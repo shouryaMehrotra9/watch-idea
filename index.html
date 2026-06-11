@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HeartBeat DJ - AI Smartwatch Run DJ Simulator</title>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+
+  <header>
+    <h1>HeartBeat DJ <span class="badge">AI DJ Engine v1.0</span></h1>
+    <p>Real-Time Heart-Rate Responsive Smartwatch Music Prototype</p>
+  </header>
+
+  <main>
+    <!-- Column 1: Smartwatch Simulator Chassis -->
+    <div class="simulator-column">
+      <div class="watch-container">
+        <!-- Straps -->
+        <div class="watch-strap-top"></div>
+        <div class="watch-strap-bottom"></div>
+        
+        <!-- Case -->
+        <div class="watch-case" id="watchCase">
+          <!-- Physical Buttons -->
+          <div class="watch-button" id="watchActionButton" title="Action Button - Trigger Transition"></div>
+          <div class="watch-crown" id="watchCrown" title="Digital Crown"></div>
+          
+          <!-- Round Screen -->
+          <div class="watch-screen-container">
+            <!-- View 1: Welcome/Start -->
+            <div class="watch-view active" id="viewStart">
+              <div class="watch-logo-ring">
+                <div class="watch-logo-inner">DJ</div>
+              </div>
+              <div class="watch-app-name">HEARTBEAT DJ</div>
+              <div class="watch-app-sub">AI music synced to your heart rate</div>
+              <button class="watch-btn-primary" id="btnStartWorkout">START RUN</button>
+            </div>
+            
+            <!-- View 2: Workout/Active Player -->
+            <div class="watch-view" id="viewWorkout">
+              <div class="watch-header-status">
+                <span id="watchDjStatus">AI DJ ACTIVE</span>
+              </div>
+              
+              <!-- Heart Rate Display -->
+              <div class="watch-bpm-container">
+                <div class="watch-bpm-heart" id="watchHeartIcon">❤</div>
+                <div class="watch-bpm-number" id="watchBpmVal">120</div>
+                <div class="watch-bpm-unit">BPM</div>
+              </div>
+              
+              <!-- Workout Metrics Grid -->
+              <div class="watch-stats-grid">
+                <div class="watch-stat-item">
+                  <span class="watch-stat-label">TIME</span>
+                  <span class="watch-stat-value" id="watchStatTime">00:00:00</span>
+                </div>
+                <div class="watch-stat-item">
+                  <span class="watch-stat-label">DIST</span>
+                  <span class="watch-stat-value" id="watchStatDist">0.00 km</span>
+                </div>
+                <div class="watch-stat-item">
+                  <span class="watch-stat-label">PACE</span>
+                  <span class="watch-stat-value" id="watchStatPace">--:--</span>
+                </div>
+                <div class="watch-stat-item">
+                  <span class="watch-stat-label">CAL</span>
+                  <span class="watch-stat-value" id="watchStatCal">0 kcal</span>
+                </div>
+              </div>
+              
+              <!-- Track Marquee -->
+              <div class="watch-track-marquee">
+                <span class="watch-track-text" id="watchTrackTitle">Select a track...</span>
+              </div>
+              
+              <!-- Playback Controls -->
+              <div class="watch-control-bar">
+                <button class="watch-control-btn" id="btnWatchPrev" title="Previous Track">⏮</button>
+                <button class="watch-control-btn btn-play-pause" id="btnWatchPlayPause" title="Play/Pause">▶</button>
+                <button class="watch-control-btn" id="btnWatchNext" title="Next Track">⏭</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      
+      <p style="font-size: 0.8rem; color: var(--text-muted); text-align: center; max-width: 300px;">
+        💡 <b>Interact:</b> Click the watch physical buttons, start the run, and adjust heart rate on the dashboard to test AI transitions.
+      </p>
+    </div>
+
+    <!-- Column 2: Simulator Companion Panel & AI Logs -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>AI DJ Companion Dashboard</span>
+        <span style="font-size: 0.8rem; color: var(--accent-cyan); font-weight: normal;" id="statusIndicator">Ready</span>
+      </div>
+      
+      <div class="dashboard-grid">
+        <!-- Section A: Heart Rate Controller -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>Simulated Heart Rate</span>
+            <span class="value-glow"><span id="bpmSliderVal">120</span> BPM</span>
+          </div>
+          <input type="range" min="60" max="180" value="120" class="custom-slider" id="heartRateSlider">
+          
+          <div style="margin-top: 0.5rem;">
+            <div class="control-label" style="font-size: 0.75rem; margin-bottom: 0.3rem;">Workout Preset Phases</div>
+            <div class="preset-grid">
+              <button class="btn-preset" data-bpm="80" id="presetWarmup">
+                <span>Warmup</span>
+                <span class="preset-sub">80 BPM</span>
+              </button>
+              <button class="btn-preset active" data-bpm="120" id="presetSteady">
+                <span>Steady Run</span>
+                <span class="preset-sub">120 BPM</span>
+              </button>
+              <button class="btn-preset sprint" data-bpm="165" id="presetSprint">
+                <span>Sprint Peak 🔥</span>
+                <span class="preset-sub">165 BPM</span>
+              </button>
+              <button class="btn-preset" data-bpm="85" id="presetCooldown">
+                <span>Active Recovery</span>
+                <span class="preset-sub">85 BPM</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section B: AI DJ Visualizer Console -->
+        <div class="visualizer-card">
+          <div class="control-label">
+            <span>AI DJ Audio Waveform & Equalizer</span>
+            <span id="visPlaybackRate" style="color: var(--accent-violet); font-size: 0.8rem; font-family: var(--font-display); font-weight: 700;">1.00x Pitch-Preserved</span>
+          </div>
+          
+          <div class="visualizer-screen">
+            <canvas class="visualizer-canvas" id="canvasEqualizer"></canvas>
+          </div>
+          
+          <div class="dj-timeline-wrapper">
+            <div class="dj-timeline">
+              <div class="dj-timeline-progress" id="timelineProgress"></div>
+            </div>
+            <div class="dj-timeline-markers">
+              <span id="secIntro" style="color: var(--accent-cyan);">Intro</span>
+              <span id="secVerse">Verse</span>
+              <span id="secDrop" style="color: var(--accent-pink);">Peak Drop</span>
+              <span id="secCooldown" style="color: var(--accent-green);">Cooldown</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section C: Music Library & Uploader -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>AI DJ Music Library</span>
+          </div>
+          
+          <div class="track-selector-container" id="trackLibrary">
+            <!-- Dynamically populated from JS -->
+          </div>
+          
+          <div class="upload-btn-container">
+            <input type="file" class="upload-input" id="trackUploadInput" accept="audio/*">
+            <button class="upload-trigger-btn">
+              <span>📤 Import Custom Track to AI DJ</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Section D: Live AI Console Logs -->
+        <div class="console-card">
+          <div class="control-label">
+            <span>AI DJ Brain Diagnostics</span>
+            <span style="font-size: 0.7rem; color: var(--text-dark);">Live Terminal</span>
+          </div>
+          <div class="console-terminal" id="consoleTerminal">
+            <!-- Log messages print here -->
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ML Waveform Scanner Overlay -->
+  <div class="ml-scanner-overlay" id="mlScannerOverlay">
+    <div class="ml-scanner-box">
+      <div class="ml-scanner-icon"></div>
+      <div class="ml-scanner-title">AI/ML Audio Structural Scanner</div>
+      <div class="ml-scanner-progress">
+        <div class="ml-scanner-progress-bar" id="mlScannerProgressBar"></div>
+      </div>
+      <div class="ml-scanner-log" id="mlScannerLog">Extracting audio spectrogram...</div>
+    </div>
+  </div>
+
+  <footer>
+    <p>HeartBeat DJ Simulator &copy; 2026. Made with Google Gemini. 
+      Learn more details by reviewing the <a href="file:///C:/Users/SHOURYA/.gemini/antigravity/brain/6750f118-03c7-4d06-8717-520e823b4a80/implementation_plan.md" target="_blank">Implementation Plan</a>.
+    </p>
+  </footer>
+
+  <!-- Scripts -->
+  <script src="tracks.js"></script>
+  <script src="audio-engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
