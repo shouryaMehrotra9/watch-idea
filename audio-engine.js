@@ -197,7 +197,11 @@ class AIDJEngine {
     
     // Reset play start time for elapsed duration calculations
     this.trackPlayStartTime = 0;
-    this.trackSessionCount[track.id] = (this.trackSessionCount[track.id] || 0) + 1;
+    // Note: trackSessionCount is incremented in autoSwitchToTrack for transitions
+    // Only increment here when setTrack is called directly (initial load / upload)
+    if (!this.isTransitioning) {
+      this.trackSessionCount[track.id] = (this.trackSessionCount[track.id] || 0) + 1;
+    }
     
     this.currentSection = 'intro';
     
@@ -305,7 +309,8 @@ class AIDJEngine {
       this.checkTempoMismatch();
     }
     
-    // Log target status based on heart rate within the current track (fallback cues)
+    // Fallback direct section cues — re-check isTransitioning here because the calls above
+    // may have synchronously set it (triggerDropTransition sets it immediately)
     if (this.isPlaying && !this.isTransitioning) {
       if (bpm >= 145 && this.currentSection !== 'drop') {
         this.log(`Heart rate at peak (${bpm} BPM). AI DJ triggering Drop Transition!`, "ai");
@@ -366,9 +371,11 @@ class AIDJEngine {
       if (fallbackCandidates.length > 0) {
         fallbackCandidates.sort((a, b) => getMatchScore(a) - getMatchScore(b));
         targetTrack = fallbackCandidates[0];
-      } else {
+      } else if (zoneTracks.length > 0) {
+        // Only 1 track in zone and it IS the current one — take it (repeat)
         targetTrack = zoneTracks[0];
       }
+      // If zoneTracks is empty, targetTrack remains null and the caller logs a warning
     }
     
     if (targetTrack) {
@@ -439,6 +446,7 @@ class AIDJEngine {
         let jumpTime = 0;
         
         // Register play count to rotate sections (Play different parts before repeating drops)
+        // Increment here (the single source of truth for auto-transitions); setTrack skips this during transitions.
         this.trackSessionCount[targetTrack.id] = (this.trackSessionCount[targetTrack.id] || 0) + 1;
         const playCount = this.trackSessionCount[targetTrack.id];
         const rotation = playCount % 3;
@@ -617,8 +625,8 @@ class AIDJEngine {
             
             // Reset both filters to standard lowpass open (completes Bass Cut swap!)
             const resetNow = this.audioCtx.currentTime;
-            this.filterA.cancelScheduledValues(resetNow);
-            this.filterB.cancelScheduledValues(resetNow);
+            this.filterA.frequency.cancelScheduledValues(resetNow);
+            this.filterB.frequency.cancelScheduledValues(resetNow);
             this.filterA.type = 'lowpass';
             this.filterB.type = 'lowpass';
             this.filterA.frequency.setValueAtTime(20000, resetNow);
@@ -650,7 +658,13 @@ class AIDJEngine {
   }
 
   nextTrack() {
-    this.log("User clicked Next. AI DJ determining next best track...", "info");
+    // Guard: if already mid-transition, do nothing (autoSwitchToTrack has its own guard
+    // but we skip the expensive filter/sort work and prevent duplicate log spam)
+    if (this.isTransitioning) {
+      this.log("nextTrack() called but a transition is already in progress. Skipping.", "warn");
+      return;
+    }
+    this.log("AI DJ determining next best track...", "info");
     
     let targetZone = 'warmup';
     if (this.heartRate >= 145) {
@@ -718,16 +732,21 @@ class AIDJEngine {
       const prevTrack = tracksPool.find(t => t.id === prevTrackId);
       
       if (prevTrack) {
-        // Pop the current track out of history so we backtrack
+        // Pop the current track from history so we backtrack cleanly.
+        // updateTrackState (called inside autoSwitchToTrack) will re-add prevTrack at the end.
         this.playedHistory.pop();
+        // Also pop the prevTrack entry so updateTrackState can re-add it fresh (avoids duplicate)
+        if (this.playedHistory[this.playedHistory.length - 1] === prevTrackId) {
+          this.playedHistory.pop();
+        }
         this.log(`AI DJ backtrack: Reverting to '${prevTrack.title}' from history.`, "ai");
         this.autoSwitchToTrack(prevTrack, targetZone, true); // true = snappy manual skip
         return;
       }
     }
     
-    // Fallback: if no history, just trigger section jump back to start
-    this.log("No previous track history. Restarting section...", "warn");
+    // Fallback: if no history, restart the current section from its beginning
+    this.log("No previous track history. Restarting current section...", "warn");
     this.triggerIntraSongSectionJump(this.currentSection);
   }
 
@@ -751,57 +770,11 @@ class AIDJEngine {
   }
 
   handleSongEnded() {
-    this.log(`Track '${this.currentTrack.title}' completed. Fetching next queue track...`, "system");
-    
-    let targetZone = 'warmup';
-    if (this.heartRate >= 145) {
-      targetZone = 'peak';
-    } else if (this.heartRate >= 110) {
-      targetZone = 'cardio';
-    }
-    
-    const tracksPool = window.TRACKS || [];
-    if (tracksPool.length === 0) return;
-    
-    // Select the next best matching track by BPM proximity (excluding played history)
-    const currentId = this.currentTrack ? this.currentTrack.id : null;
-    const prevId = this.previousTrackId;
-    
-    let available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId && !this.playedHistory.includes(t.id));
-    if (available.length === 0) {
-      this.playedHistory = currentId ? [currentId] : [];
-      if (prevId) this.playedHistory.push(prevId);
-      available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId);
-    }
-    if (available.length === 0) {
-      available = tracksPool.filter(t => t.id !== currentId);
-    }
-    
-    // Sort by weighted AI match score (BPM proximity + section energy matching)
-    const targetBpm = this.heartRate;
-    const targetEnergy = targetBpm >= 145 ? 0.95 : (targetBpm >= 110 ? 0.75 : 0.45);
-    const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
-    
-    const getMatchScore = (t) => {
-      const sectionEnergy = (t.sections && t.sections[playSection] && t.sections[playSection].energy) || t.energy || 0.5;
-      const bpmDiff = Math.abs(t.bpm - targetBpm);
-      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
-      return (bpmDiff * 0.6) + (energyDiff * 100 * 0.4);
-    };
-    
-    available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
-    
-    const nextTrack = available[0] || tracksPool[0];
-    
-    this.log(`AI DJ Queue: Loading next best track: '${nextTrack.title}' to maintain pace.`, "system");
-    
-    this.setTrack(nextTrack);
-    this.play();
-    
-    // Notify controller
-    if (window.dispatchEvent) {
-      window.dispatchEvent(new CustomEvent('ai-dj-track-changed', { detail: { trackId: nextTrack.id } }));
-    }
+    if (!this.currentTrack) return;
+    this.log(`Track '${this.currentTrack.title}' ended. AI DJ crossfading to next track...`, "system");
+    // Route through nextTrack() so the dual-deck crossfade system is used instead of a hard cut.
+    // nextTrack() applies the same smart BPM/energy matching + autoSwitchToTrack crossfade.
+    this.nextTrack();
   }
 
   checkIntraSongPacing(bpm) {
@@ -869,7 +842,7 @@ class AIDJEngine {
       const activeFilter = this.getActiveFilter();
       
       // Smooth high-pass/low-pass filter sweep fade-out
-      activeFilter.cancelScheduledValues(now);
+      activeFilter.frequency.cancelScheduledValues(now);
       activeFilter.type = 'lowpass';
       activeFilter.frequency.setValueAtTime(20000, now);
       activeFilter.frequency.exponentialRampToValueAtTime(500, now + 0.8);
@@ -1027,8 +1000,15 @@ class AIDJEngine {
   checkSectionCues() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
+    // Apply same cooldown guard used by energy/tempo mismatch checks to prevent rapid-fire
+    // intra-song transitions since timeupdate fires up to 20x per second.
+    const nowSec = Date.now() / 1000;
+    const cooldownOk = (nowSec - this.lastTransitionTime) >= this.minPlayTimeBetweenTransitions;
+    
     // Check if we should jump to a better matching section within the current track
-    this.checkIntraSongPacing(this.heartRate);
+    if (cooldownOk) {
+      this.checkIntraSongPacing(this.heartRate);
+    }
     if (this.isTransitioning) return;
     
     const time = this.getActiveDeck().currentTime;
@@ -1118,7 +1098,7 @@ class AIDJEngine {
       const activeFilter = this.getActiveFilter();
       
       // Web Audio Filter sweep: low-pass down to filter out bass, creating build-up tension
-      activeFilter.cancelScheduledValues(now);
+      activeFilter.frequency.cancelScheduledValues(now);
       activeFilter.type = 'highpass';
       activeFilter.frequency.setValueAtTime(100, now);
       activeFilter.frequency.exponentialRampToValueAtTime(1500, now + 1.2);
@@ -1167,7 +1147,7 @@ class AIDJEngine {
       const activeFilter = this.getActiveFilter();
       
       // Smooth filter sweep: drop cutoff frequency to make the song sound "underwater"
-      activeFilter.cancelScheduledValues(now);
+      activeFilter.frequency.cancelScheduledValues(now);
       activeFilter.type = 'lowpass';
       activeFilter.frequency.setValueAtTime(20000, now);
       activeFilter.frequency.exponentialRampToValueAtTime(400, now + 1.5);
@@ -1204,7 +1184,7 @@ class AIDJEngine {
       data[i] = Math.random() * 2 - 1; // White noise
     }
     
-    const noiseNode = this.audioCtx.createBufferSource(buffer);
+    const noiseNode = this.audioCtx.createBufferSource(); // createBufferSource takes no arguments
     noiseNode.buffer = buffer;
     
     // Noise bandpass filter (to sweep frequencies)
