@@ -65,6 +65,37 @@ class AIDJEngine {
     setupDeckListeners(this.deckB, 'B');
   }
 
+  setupPipelineListeners() {
+    Pipeline.on(EVENTS.BIOMETRIC_UPDATE, (data) => {
+        if (data && data.bpm) this.setHeartRate(data.bpm);
+    });
+
+    Pipeline.on(EVENTS.UI_PLAY_PAUSE, () => {
+        if (this.isPlaying) this.pause();
+        else this.play();
+    });
+
+    Pipeline.on(EVENTS.UI_NEXT_TRACK, () => {
+        this.nextTrack();
+    });
+
+    Pipeline.on(EVENTS.UI_PREV_TRACK, () => {
+        this.prevTrack();
+    });
+
+    Pipeline.on(EVENTS.UI_SEEK, (data) => {
+        if (data && data.percent !== undefined) this.seek(data.percent);
+    });
+
+    Pipeline.on(EVENTS.UI_SET_TRACK, (data) => {
+        if (data && data.track) this.setTrack(data.track);
+    });
+
+    Pipeline.on(EVENTS.UI_START_WORKOUT, () => {
+        this.init();
+    });
+  }
+
   init() {
     if (this.audioCtx) return;
     

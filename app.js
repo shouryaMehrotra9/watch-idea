@@ -9,8 +9,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let timerIntervalId = null;
   let animationFrameId = null;
   
-  // --- INSTANTIATE DJ ENGINE ---
-  const djEngine = new AIDJEngine(logToConsole, updateWatchUI);
+  // Local reference for visualizer checks (engine still emits state but analyser is needed for drawing)
+  const djEngine = new AIDJEngine();
   
   // --- DOM ELEMENTS ---
   const watchCase = document.getElementById('watchCase');
@@ -70,7 +70,7 @@ document.addEventListener('DOMContentLoaded', () => {
   renderTrackLibrary();
   
   // Set initial engine configurations
-  djEngine.setHeartRate(120);
+  Pipeline.emit(EVENTS.BIOMETRIC_UPDATE, { bpm: 120, source: 'simulator' });
   updateHeartAnimation(120);
   
   // --- CONSOLE LOGGER ---
@@ -84,9 +84,35 @@ document.addEventListener('DOMContentLoaded', () => {
     consoleTerminal.scrollTop = consoleTerminal.scrollHeight;
   }
   
+  // --- PIPELINE SUBSCRIPTIONS ---
+  Pipeline.on(EVENTS.ENGINE_LOG, (data) => {
+    logToConsole(data.message, data.type);
+  });
+
+  Pipeline.on(EVENTS.ENGINE_STATE_CHANGE, (state) => {
+    updateWatchUI(state);
+  });
+
+  Pipeline.on(EVENTS.ENGINE_TRACK_CHANGE, (data) => {
+    const index = TRACKS.findIndex(t => t.id === data.trackId);
+    if (index !== -1) {
+      activeTrackIndex = index;
+      highlightActiveLibraryTrack();
+    }
+  });
+
+  Pipeline.on(EVENTS.ENGINE_HAPTIC, (data) => {
+    const duration = data.duration || 1000;
+    logToConsole(`Watch haptic motor active: Pulsing watch chassis for ${duration}ms.`, "system");
+    watchCase.classList.add('vibrate');
+    setTimeout(() => {
+      watchCase.classList.remove('vibrate');
+    }, duration);
+  });
+
   // Push initial greeting to log console
-  logToConsole("Welcome to HeartBeat DJ Simulator Dashboard.", "system");
-  logToConsole("AI DJ state engine loaded. Awaiting run activation.", "ai");
+  logToConsole("Welcome to HeartBeat DJ Ultimate Pipeline Dashboard.", "system");
+  logToConsole("Event Bus initialized. Ready for sensor integration.", "ai");
 
   // --- EVENT LISTENERS ---
   
@@ -94,14 +120,16 @@ document.addEventListener('DOMContentLoaded', () => {
   btnStartWorkout.addEventListener('click', startWorkout);
   
   // Watch Play / Pause
-  btnWatchPlayPause.addEventListener('click', togglePlayback);
+  btnWatchPlayPause.addEventListener('click', () => {
+    Pipeline.emit(EVENTS.UI_PLAY_PAUSE);
+  });
   
   // Watch Next / Prev
   btnWatchNext.addEventListener('click', () => {
-    if (isWorkoutRunning) djEngine.nextTrack();
+    if (isWorkoutRunning) Pipeline.emit(EVENTS.UI_NEXT_TRACK);
   });
   btnWatchPrev.addEventListener('click', () => {
-    if (isWorkoutRunning) djEngine.prevTrack();
+    if (isWorkoutRunning) Pipeline.emit(EVENTS.UI_PREV_TRACK);
   });
   
   // Physical Watch Buttons
@@ -122,7 +150,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setTimeout(() => watchCrown.style.transform = 'translateY(-50%) scale(1)', 100);
     // Cycle tracks
     if (isWorkoutRunning) {
-      djEngine.nextTrack();
+      Pipeline.emit(EVENTS.UI_NEXT_TRACK);
     }
   });
 
@@ -149,32 +177,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // Audio Upload
   trackUploadInput.addEventListener('change', handleTrackUpload);
 
-  // Watch vibration listener
-  window.addEventListener('ai-dj-vibrate', (e) => {
-    const duration = e.detail.duration || 1000;
-    logToConsole(`Watch haptic motor active: Pulsing watch chassis for ${duration}ms.`, "system");
-    watchCase.classList.add('vibrate');
-    setTimeout(() => {
-      watchCase.classList.remove('vibrate');
-    }, duration);
-  });
-
-  // Handle auto-track switches from the engine
-  window.addEventListener('ai-dj-track-changed', (e) => {
-    const trackId = e.detail.trackId;
-    const index = TRACKS.findIndex(t => t.id === trackId);
-    if (index !== -1) {
-      activeTrackIndex = index;
-      highlightActiveLibraryTrack();
-      logToConsole(`[AI DJ] Auto-selected track: Successfully switched interface highlight to index ${index} (${TRACKS[index].title}).`, "ai");
-    }
-  });
-
   // --- WORKOUT METRICS SIMULATOR ---
   
   function startWorkout() {
-    // Initial audio trigger to unlock AudioContext
-    djEngine.init();
+    Pipeline.emit(EVENTS.UI_START_WORKOUT);
     
     viewStart.classList.remove('active');
     viewWorkout.classList.add('active');
@@ -185,7 +191,7 @@ document.addEventListener('DOMContentLoaded', () => {
     logToConsole("Workout session initiated on watch. GPS connected.", "system");
     
     // Set first track
-    djEngine.setTrack(TRACKS[activeTrackIndex]);
+    Pipeline.emit(EVENTS.UI_SET_TRACK, { track: TRACKS[activeTrackIndex] });
     
     // Start workout metrics increment loop
     workoutSeconds = 0;
@@ -195,7 +201,7 @@ document.addEventListener('DOMContentLoaded', () => {
     timerIntervalId = setInterval(updateWorkoutMetrics, 1000);
     
     // Play music
-    djEngine.play();
+    Pipeline.emit(EVENTS.UI_PLAY_PAUSE);
     
     // Start Visualizer Canvas loop
     startVisualizer();
@@ -213,8 +219,6 @@ document.addEventListener('DOMContentLoaded', () => {
     watchStatTime.innerText = `${hrs}:${mins}:${secs}`;
     
     // Pace Calculation based on Heart Rate
-    // E.g. 150 HR = 4.0 min/km (240s). 80 HR = 8.5 min/km (510s)
-    // Formula: Pace (seconds per km) = 40000 / HR
     const paceSecondsPerKm = Math.round(40000 / djEngine.heartRate);
     
     // Format Pace to min:sec
@@ -222,13 +226,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const paceSecs = String(paceSecondsPerKm % 60).padStart(2, '0');
     watchStatPace.innerText = `${paceMins}:${paceSecs} /km`;
     
-    // Distance increments: speed in km/s = 1 / paceSecondsPerKm
+    // Distance increments
     const distanceInc = 1 / paceSecondsPerKm;
     simulatedDistance += distanceInc;
     watchStatDist.innerText = `${simulatedDistance.toFixed(2)} km`;
     
-    // Calories burned rate (higher HR = more calories)
-    // Formula: Cal = HR * 0.0015 per sec
+    // Calories burned rate
     const calorieInc = djEngine.heartRate * 0.0015;
     simulatedCalories += calorieInc;
     watchStatCal.innerText = `${Math.round(simulatedCalories)} kcal`;
@@ -239,22 +242,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const percent = (djEngine.audioElement.currentTime / djEngine.audioElement.duration) * 100;
         timelineProgress.style.width = `${percent}%`;
       } else if (djEngine.isSynthFallbackActive) {
-        // Simulate visual progress in synthesizer mode
         const stepPercent = ((djEngine.synthStep % 16) / 16) * 100;
         timelineProgress.style.width = `${stepPercent}%`;
       }
     }
   }
-
-  function togglePlayback() {
-    if (djEngine.isPlaying) {
-      djEngine.pause();
-    } else {
-      djEngine.play();
-    }
-  }
-  
-
 
   function triggerHeartRateChange(bpm) {
     bpmSliderVal.innerText = bpm;
@@ -263,13 +255,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // Adjust heart icon pulse speed
     updateHeartAnimation(bpm);
     
-    // Send rate to engine
-    djEngine.setHeartRate(bpm);
+    // Send rate to pipeline
+    Pipeline.emit(EVENTS.BIOMETRIC_UPDATE, { bpm, source: 'simulator' });
     
     // Color code slider based on heart rate zones
     if (bpm >= 150) {
       heartRateSlider.className = "custom-slider sprint-active";
-      // Auto active preset
       setActivePreset(presetSprint);
     } else if (bpm >= 115) {
       heartRateSlider.className = "custom-slider";
@@ -284,8 +275,6 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   
   function updateHeartAnimation(bpm) {
-    // BPM = beats per minute. Beats per second = BPM / 60.
-    // Animation period = 60 / BPM. E.g. 120 BPM = 0.5s period.
     const duration = 60 / bpm;
     watchHeartIcon.style.animationDuration = `${duration}s`;
   }
@@ -317,11 +306,11 @@ document.addEventListener('DOMContentLoaded', () => {
         highlightActiveLibraryTrack();
         logToConsole(`Library track selected: ${track.title}`, "info");
         
-        djEngine.setTrack(track);
+        Pipeline.emit(EVENTS.UI_SET_TRACK, { track });
         if (isWorkoutRunning) {
-          djEngine.play();
+          if (!djEngine.isPlaying) Pipeline.emit(EVENTS.UI_PLAY_PAUSE);
         } else {
-          startWorkout(); // Auto-start workout on click
+          startWorkout();
         }
       });
       
@@ -346,13 +335,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const file = event.target.files[0];
     if (!file) return;
     
-    // Activate ML Scanner Overlay
     mlScannerOverlay.classList.add('active');
     mlScannerProgressBar.style.width = '0%';
     mlScannerLog.innerText = "Extracting binary file metadata...";
     
-    // Initialize Web Audio Context if not initialized
-    djEngine.init();
+    Pipeline.emit(EVENTS.UI_START_WORKOUT); // Initialize context
     
     const reader = new FileReader();
     reader.onload = async (e) => {
@@ -361,12 +348,10 @@ document.addEventListener('DOMContentLoaded', () => {
         mlScannerLog.innerText = "Decoding audio container channels...";
         mlScannerProgressBar.style.width = '40%';
         
-        // Decode raw audio channels into PCM buffer
         const audioBuffer = await djEngine.audioCtx.decodeAudioData(arrayBuffer);
         mlScannerLog.innerText = "Running CNN beat extraction & energy segmentation...";
         mlScannerProgressBar.style.width = '75%';
         
-        // Run the dynamic beat-tracking and sectioning algorithm!
         const analysis = djEngine.analyzeAudioBuffer(audioBuffer);
         mlScannerLog.innerText = "Registering dynamic section markers...";
         mlScannerProgressBar.style.width = '95%';
@@ -378,11 +363,11 @@ document.addEventListener('DOMContentLoaded', () => {
           artist: "Uploaded Track",
           genre: "User Beat (Auto Scanned)",
           bpm: analysis.bpm,
-          url: URL.createObjectURL(file), // blob URL bypasses CORS
+          url: URL.createObjectURL(file),
           sections: analysis.sections,
           energy: 0.7,
           description: "Local file dynamically analyzed by AI engine.",
-          isAnalyzed: true // prevent re-analysis
+          isAnalyzed: true
         };
         
         TRACKS.push(newTrack);
@@ -390,14 +375,13 @@ document.addEventListener('DOMContentLoaded', () => {
         renderTrackLibrary();
         
         logToConsole(`[ML Model] Dynamic analysis complete! Detected BPM: ${analysis.bpm}. Peak Drop starts at ${analysis.sections.drop.start}s.`, "ai");
-        logToConsole(`Successfully loaded ${newTrack.title} into AI library.`, "system");
         
         mlScannerProgressBar.style.width = '100%';
         setTimeout(() => {
           mlScannerOverlay.classList.remove('active');
-          djEngine.setTrack(newTrack);
+          Pipeline.emit(EVENTS.UI_SET_TRACK, { track: newTrack });
           if (isWorkoutRunning) {
-            djEngine.play();
+            if (!djEngine.isPlaying) Pipeline.emit(EVENTS.UI_PLAY_PAUSE);
           } else {
             startWorkout();
           }
@@ -414,48 +398,159 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // --- WATCH AND EQUALIZER UI UPDATES ---
 
-  function updateWatchUI() {
-    if (!djEngine.currentTrack) return;
+  function updateWatchUI(state) {
+    if (!state.currentTrack) return;
     
     // Set title text
-    watchTrackTitle.innerText = `${djEngine.currentTrack.title} - ${djEngine.currentTrack.artist}`;
+    watchTrackTitle.innerText = `${state.currentTrack.title} - ${state.currentTrack.artist}`;
     
     // Play/Pause icon check
-    if (djEngine.isPlaying) {
+    if (state.isPlaying) {
       btnWatchPlayPause.innerText = "⏸";
-      statusIndicator.innerText = "AI DJ Playing";
     } else {
       btnWatchPlayPause.innerText = "▶";
-      statusIndicator.innerText = "Paused";
     }
     
     // Playback Rate visual
-    const scalingP = Math.round(djEngine.playbackRate * 100);
-    visPlaybackRate.innerText = `${scalingP}% Tempo (${djEngine.playbackRate.toFixed(2)}x Speed)`;
+    const scalingP = Math.round(state.playbackRate * 100);
+    visPlaybackRate.innerText = `${scalingP}% Tempo (${state.playbackRate.toFixed(2)}x Speed)`;
     
     // Track sections highlighting on dashboard timeline labels
-    secIntro.style.color = djEngine.currentSection === 'intro' ? 'var(--accent-cyan)' : 'var(--text-muted)';
-    secVerse.style.color = djEngine.currentSection === 'verse' ? 'var(--accent-cyan)' : 'var(--text-muted)';
-    secDrop.style.color = djEngine.currentSection === 'drop' ? 'var(--accent-pink)' : 'var(--text-muted)';
-    secCooldown.style.color = djEngine.currentSection === 'cooldown' ? 'var(--accent-green)' : 'var(--text-muted)';
+    secIntro.style.color = state.currentSection === 'intro' ? 'var(--accent-cyan)' : 'var(--text-muted)';
+    secVerse.style.color = state.currentSection === 'verse' ? 'var(--accent-cyan)' : 'var(--text-muted)';
+    secDrop.style.color = state.currentSection === 'drop' ? 'var(--accent-pink)' : 'var(--text-muted)';
+    secCooldown.style.color = state.currentSection === 'cooldown' ? 'var(--accent-green)' : 'var(--text-muted)';
     
     // Display AI Match Confidence
+    // Confidence calc remains in engine but state update moves here
     const confidence = djEngine.getMatchConfidence();
     const statusLine = document.getElementById('statusIndicator');
     statusLine.innerHTML = `AI Match: <span style="color: ${confidence > 80 ? 'var(--accent-green)' : (confidence > 50 ? 'var(--accent-cyan)' : 'var(--accent-pink)')}">${confidence}% Confidence</span>`;
 
     // Watch status bar update
-    if (djEngine.isTransitioning) {
+    if (state.isTransitioning) {
       watchDjStatus.innerText = "AI TRANSITION ACTIVE";
       watchDjStatus.style.color = "var(--accent-pink)";
-    } else if (djEngine.isSynthFallbackActive) {
+    } else if (state.isSynthFallbackActive) {
       watchDjStatus.innerText = "AI SYNTH GENERATIVE";
       watchDjStatus.style.color = "var(--accent-violet)";
     } else {
-      watchDjStatus.innerText = `AI DJ: ${djEngine.currentSection.toUpperCase()}`;
+      watchDjStatus.innerText = `AI DJ: ${state.currentSection.toUpperCase()}`;
       watchDjStatus.style.color = "var(--accent-cyan)";
     }
   }
+
+  // --- AUDIO EQUALIZER CANVAS VISUALIZER ---
+  
+  function resizeCanvas() {
+    canvasEqualizer.width = canvasEqualizer.parentElement.clientWidth;
+    canvasEqualizer.height = canvasEqualizer.parentElement.clientHeight;
+  }
+  
+  function startVisualizer() {
+    if (animationFrameId) {
+      cancelAnimationFrame(animationFrameId);
+    }
+    
+    const bufferLength = djEngine.analyserNode ? djEngine.analyserNode.frequencyBinCount : 128;
+    const dataArray = new Uint8Array(bufferLength);
+    
+    function draw() {
+      animationFrameId = requestAnimationFrame(draw);
+      
+      const width = canvasEqualizer.width;
+      const height = canvasEqualizer.height;
+      
+      ctxEq.fillStyle = '#020306';
+      ctxEq.fillRect(0, 0, width, height);
+      
+      if (!djEngine.isPlaying) {
+        ctxEq.lineWidth = 2;
+        ctxEq.strokeStyle = 'rgba(0, 242, 254, 0.2)';
+        ctxEq.beginPath();
+        ctxEq.moveTo(0, height / 2);
+        ctxEq.lineTo(width, height / 2);
+        ctxEq.stroke();
+        return;
+      }
+      
+      if (djEngine.isSynthFallbackActive) {
+        ctxEq.lineWidth = 3;
+        ctxEq.strokeStyle = djEngine.currentSection === 'drop' ? 'var(--accent-pink)' : 'var(--accent-cyan)';
+        
+        ctxEq.beginPath();
+        const sliceWidth = width / 60;
+        let x = 0;
+        const beatMod = (djEngine.synthStep % 4) === 0 ? 1 : 0.3;
+        
+        for (let i = 0; i < 60; i++) {
+          const angle = (i / 60) * Math.PI * 8;
+          const amplitude = (height / 3) * Math.sin(angle + Date.now() / 80) * beatMod * (Math.random() * 0.4 + 0.6);
+          const y = height / 2 + amplitude;
+          if (i === 0) ctxEq.moveTo(x, y);
+          else ctxEq.lineTo(x, y);
+          x += sliceWidth;
+        }
+        ctxEq.stroke();
+        
+      } else {
+        djEngine.analyserNode.getByteFrequencyData(dataArray);
+        const barWidth = (width / bufferLength) * 2.5;
+        let x = 0;
+        for (let i = 0; i < bufferLength; i++) {
+          const barHeight = dataArray[i];
+          let color = '138, 43, 226';
+          if (djEngine.currentSection === 'drop') color = '255, 46, 99';
+          else if (djEngine.currentSection === 'cooldown') color = '0, 255, 135';
+          else if (djEngine.currentSection === 'intro') color = '0, 242, 254';
+          ctxEq.fillStyle = `rgba(${color}, ${barHeight / 255})`;
+          ctxEq.fillRect(x, height - barHeight / 2, barWidth - 1, barHeight / 2);
+          x += barWidth;
+        }
+      }
+    }
+    draw();
+  }
+
+  // --- TIMELINE INTERACTIVE DRAGGING / SCRUBBING ---
+  const djTimeline = document.querySelector('.dj-timeline');
+  
+  function handleTimelineScrub(e) {
+    const rect = djTimeline.getBoundingClientRect();
+    const offsetX = e.clientX - rect.left;
+    const percent = Math.max(0, Math.min(1, offsetX / rect.width));
+    timelineProgress.style.width = `${percent * 100}%`;
+    Pipeline.emit(EVENTS.UI_SEEK, { percent });
+  }
+  
+  djTimeline.addEventListener('mousedown', (e) => {
+    if (!isWorkoutRunning) return;
+    isDraggingTimeline = true;
+    handleTimelineScrub(e);
+  });
+  
+  window.addEventListener('mousemove', (e) => {
+    if (isDraggingTimeline) handleTimelineScrub(e);
+  });
+  
+  window.addEventListener('mouseup', () => {
+    isDraggingTimeline = false;
+  });
+  
+  djTimeline.addEventListener('touchstart', (e) => {
+    if (!isWorkoutRunning) return;
+    isDraggingTimeline = true;
+    handleTimelineScrub(e.touches[0]);
+  }, { passive: true });
+  
+  window.addEventListener('touchmove', (e) => {
+    if (isDraggingTimeline) handleTimelineScrub(e.touches[0]);
+  }, { passive: true });
+  
+  window.addEventListener('touchend', () => {
+    isDraggingTimeline = false;
+  });
+});
 
   // --- AUDIO EQUALIZER CANVAS VISUALIZER ---
   
