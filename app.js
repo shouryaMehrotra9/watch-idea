@@ -439,6 +439,11 @@ document.addEventListener('DOMContentLoaded', () => {
     secDrop.style.color = djEngine.currentSection === 'drop' ? 'var(--accent-pink)' : 'var(--text-muted)';
     secCooldown.style.color = djEngine.currentSection === 'cooldown' ? 'var(--accent-green)' : 'var(--text-muted)';
     
+    // Display AI Match Confidence
+    const confidence = djEngine.getMatchConfidence();
+    const statusLine = document.getElementById('statusIndicator');
+    statusLine.innerHTML = `AI Match: <span style="color: ${confidence > 80 ? 'var(--accent-green)' : (confidence > 50 ? 'var(--accent-cyan)' : 'var(--accent-pink)')}">${confidence}% Confidence</span>`;
+
     // Watch status bar update
     if (djEngine.isTransitioning) {
       watchDjStatus.innerText = "AI TRANSITION ACTIVE";

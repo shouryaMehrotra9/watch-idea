@@ -346,10 +346,22 @@ class AIDJEngine {
     const playSection = bpm >= 125 ? 'drop' : (bpm >= 110 ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
+      // Data Science Heuristic: Weighted multi-dimensional match
       const sectionEnergy = (t.sections && t.sections[playSection] && t.sections[playSection].energy) || t.energy || 0.5;
+      
+      // 1. BPM Proximity (Weight: 50%) - How much do we have to stretch the song?
       const bpmDiff = Math.abs(t.bpm - bpm);
+      const bpmScore = Math.min(100, (bpmDiff / 20) * 100); // 0 error at 0 diff, 100 error at 20 bpm diff
+      
+      // 2. Energy Alignment (Weight: 40%) - Does the mood match the heart rate?
       const energyDiff = Math.abs(sectionEnergy - targetEnergy);
-      return (bpmDiff * 0.6) + (energyDiff * 100 * 0.4);
+      const energyScore = energyDiff * 100;
+      
+      // 3. Variety Bonus (Weight: 10%) - Slightly penalize tracks that were played recently
+      const historyIndex = this.playedHistory.indexOf(t.id);
+      const varietyPenalty = historyIndex !== -1 ? (historyIndex / this.playedHistory.length) * 20 : 0;
+      
+      return (bpmScore * 0.5) + (energyScore * 0.4) + varietyPenalty;
     };
     
     let targetTrack = null;
@@ -389,6 +401,8 @@ class AIDJEngine {
   autoSwitchToTrack(targetTrack, targetZone, isManual = false) {
     if (this.isTransitioning) return;
     this.isTransitioning = true;
+    
+    this.init(); // Ensure audioCtx is initialized
     
     const crossfadeTime = isManual ? 4.0 : 8.0; // Slower, extended crossfade (4s for manual, 8s for auto)
     
@@ -535,7 +549,6 @@ class AIDJEngine {
             // --- STYLE 2: TEMPO SLAM MIX ---
             // Speed transition: smoothly slide old track rate to target rate over crossfade window
             const targetRate = rate;
-            activeDeck.playbackRate = activeDeck.playbackRate; // lock current
             
             if (this.activeTransitionInterval) clearInterval(this.activeTransitionInterval);
             
@@ -654,6 +667,40 @@ class AIDJEngine {
       };
       
       inactiveDeck.addEventListener('loadedmetadata', onMetadataLoaded);
+    }
+  }
+
+  preloadNextTrack() {
+    this.isPreloading = true;
+    
+    const tracksPool = window.TRACKS || [];
+    const currentId = this.currentTrack ? this.currentTrack.id : null;
+    const prevId = this.previousTrackId;
+    
+    // Use the same logic as nextTrack() but just to find the ID
+    let available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId && !this.playedHistory.includes(t.id));
+    if (available.length === 0) available = tracksPool.filter(t => t.id !== currentId);
+    
+    const targetBpm = this.heartRate;
+    const targetEnergy = targetBpm >= 145 ? 0.95 : (targetBpm >= 110 ? 0.75 : 0.45);
+    const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
+    
+    const getMatchScore = (t) => {
+      const sectionEnergy = (t.sections && t.sections[playSection] && t.sections[playSection].energy) || t.energy || 0.5;
+      const bpmDiff = Math.abs(t.bpm - targetBpm);
+      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
+      return (bpmDiff * 0.5) + (energyDiff * 40);
+    };
+    
+    available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
+    const nextTrack = available[0];
+    
+    if (nextTrack) {
+      this.log(`AI DJ Predictive Loading: Pre-buffering '${nextTrack.title}' for upcoming transition.`, "system");
+      const inactiveDeck = this.getInactiveDeck();
+      inactiveDeck.src = nextTrack.url;
+      inactiveDeck.preload = "auto";
+      inactiveDeck.load();
     }
   }
 
@@ -856,7 +903,7 @@ class AIDJEngine {
         this.currentSection = match ? match.type : targetSection;
         
         const endNow = this.audioCtx.currentTime;
-        activeFilter.cancelScheduledValues(endNow);
+        activeFilter.frequency.cancelScheduledValues(endNow);
         activeFilter.frequency.setValueAtTime(500, endNow);
         activeFilter.frequency.exponentialRampToValueAtTime(20000, endNow + 0.8);
         
@@ -999,6 +1046,15 @@ class AIDJEngine {
 
   checkSectionCues() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
+    
+    // Predictive Loading: If we are 15s away from a potential transition, pre-buffer the next best track
+    const time = this.getActiveDeck().currentTime;
+    const elapsed = time - this.trackPlayStartTime;
+    const isApproachingThreshold = elapsed >= this.targetSliceDuration - 20;
+    
+    if (isApproachingThreshold && !this.isPreloading) {
+      this.preloadNextTrack();
+    }
     
     // Apply same cooldown guard used by energy/tempo mismatch checks to prevent rapid-fire
     // intra-song transitions since timeupdate fires up to 20x per second.
@@ -1172,6 +1228,7 @@ class AIDJEngine {
 
   // Procedural white noise build-up synth riser
   synthesizeRiser(duration, callback) {
+    if (!this.audioCtx) this.init();
     if (!this.audioCtx) return;
     
     const now = this.audioCtx.currentTime;
@@ -1474,12 +1531,59 @@ class AIDJEngine {
 
   async lazyAnalyzeTrack(track) {
     if (track.isAnalyzed || track.url.startsWith('blob:')) return;
+    
+    // Check persistence cache first
+    const cached = localStorage.getItem(`ai_dj_analysis_${track.id}`);
+    if (cached) {
+      try {
+        const data = JSON.parse(cached);
+        track.bpm = data.bpm;
+        track.sections = data.sections;
+        track.isAnalyzed = true;
+        this.log(`AI DJ Brain: Restored analysis for '${track.title}' from local storage cache.`, "system");
+        this.updatePlaybackRate();
+        this.onStateChange();
+        return;
+      } catch (e) {
+        localStorage.removeItem(`ai_dj_analysis_${track.id}`);
+      }
+    }
+
     try {
       track.isAnalyzed = true;
       await this.loadAndAnalyzeTrack(track);
+      
+      // Save to persistence cache
+      localStorage.setItem(`ai_dj_analysis_${track.id}`, JSON.stringify({
+        bpm: track.bpm,
+        sections: track.sections
+      }));
     } catch (e) {
       // fallback metadata remains active
     }
+  }
+
+  // Calculate a 0-100 confidence score of the current match
+  getMatchConfidence() {
+    if (!this.currentTrack) return 0;
+    
+    const targetBpm = this.heartRate;
+    const currentBpm = this.currentTrack.bpm * this.playbackRate;
+    const targetEnergy = this.getTargetEnergy(this.heartRate);
+    
+    const time = this.getActiveDeck().currentTime;
+    const secInfo = this.getCurrentSectionInfo(time);
+    const currentEnergy = secInfo.energy || 0.5;
+    
+    // BPM Confidence: 100 if identical, 0 if > 20% diff
+    const bpmDiff = Math.abs(targetBpm - currentBpm) / targetBpm;
+    const bpmConf = Math.max(0, 100 - (bpmDiff * 500));
+    
+    // Energy Confidence: 100 if identical, 0 if > 0.5 diff
+    const energyDiff = Math.abs(targetEnergy - currentEnergy);
+    const energyConf = Math.max(0, 100 - (energyDiff * 200));
+    
+    return Math.round((bpmConf * 0.6) + (energyConf * 0.4));
   }
 
   async loadAndAnalyzeTrack(track) {
