@@ -873,6 +873,9 @@ class AIDJEngine {
         const inactiveDeckName = this.activeDeck === 'A' ? 'B' : 'A';
         const useDSP = Math.abs(rate - 1.0) >= 0.01;
         this.connectDeckNodes(inactiveDeckName, useDSP);
+        inactiveDeck.preservesPitch = false;
+        inactiveDeck.webkitPreservesPitch = false;
+        inactiveDeck.mozPreservesPitch = false;
         inactiveDeck.playbackRate = rate;
         if (useDSP) {
           this.updatePitchShifterForDeck(inactiveDeckName, rate);
@@ -1421,6 +1424,13 @@ class AIDJEngine {
       }
       
       // Set playback rate on both decks so they match tempo seamlessly
+      this.deckA.preservesPitch = false;
+      this.deckA.webkitPreservesPitch = false;
+      this.deckA.mozPreservesPitch = false;
+      this.deckB.preservesPitch = false;
+      this.deckB.webkitPreservesPitch = false;
+      this.deckB.mozPreservesPitch = false;
+      
       this.deckA.playbackRate = rate;
       this.deckB.playbackRate = rate;
       
@@ -2823,9 +2833,9 @@ class Jungle {
     this.input = context.createGain();
     this.output = context.createGain();
     
-    var delayTime = 0.100;
-    var fadeTime = 0.050;
-    var bufferTime = 0.100;
+    var delayTime = 0.050;
+    var fadeTime = 0.025;
+    var bufferTime = 0.050;
     
     var mod1 = context.createBufferSource();
     var mod2 = context.createBufferSource();
