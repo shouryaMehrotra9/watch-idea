@@ -1370,7 +1370,7 @@ class AIDJEngine {
   updatePitchShifterForDeck(deckName, rate) {
     const shifter = deckName === 'A' ? this.pitchShifterA : this.pitchShifterB;
     if (shifter) {
-      const pitchOffset = (1 / rate) - 1;
+      const pitchOffset = 2 * ((1 / rate) - 1);
       shifter.setPitchOffset(pitchOffset);
     }
   }
