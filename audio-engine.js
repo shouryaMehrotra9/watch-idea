@@ -1266,9 +1266,7 @@ class AIDJEngine {
       activeFilter.frequency.setValueAtTime(20000, now);
       activeFilter.frequency.exponentialRampToValueAtTime(500, now + 0.8);
       
-      activeGain.gain.cancelScheduledValues(now);
-      activeGain.gain.setValueAtTime(activeGain.gain.value, now);
-      activeGain.gain.exponentialRampToValueAtTime(0.01, now + 0.8);
+      this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value || 0.8, 0.0, now, 0.8);
       
       setTimeout(() => {
         activeDeck.currentTime = targetTime;
