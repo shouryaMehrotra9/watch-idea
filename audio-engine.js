@@ -2699,13 +2699,13 @@ if (typeof module !== 'undefined' && module.exports) {
 // ─────────────────────────────────────────────────────────────────────
 
 function createFadeBuffer(context, activeTime, fadeTime) {
-    var length1 = activeTime * context.sampleRate;
-    var length2 = (activeTime - 2*fadeTime) * context.sampleRate;
+    var length1 = Math.round(activeTime * context.sampleRate);
+    var length2 = Math.round((activeTime - 2*fadeTime) * context.sampleRate);
     var length = length1 + length2;
     var buffer = context.createBuffer(1, length, context.sampleRate);
     var p = buffer.getChannelData(0);
         
-    var fadeLength = fadeTime * context.sampleRate;
+    var fadeLength = Math.round(fadeTime * context.sampleRate);
     var fadeIndex1 = fadeLength;
     var fadeIndex2 = length1 - fadeLength;
     
@@ -2727,8 +2727,8 @@ function createFadeBuffer(context, activeTime, fadeTime) {
 }
 
 function createDelayTimeBuffer(context, activeTime, fadeTime, shiftUp) {
-    var length1 = activeTime * context.sampleRate;
-    var length2 = (activeTime - 2*fadeTime) * context.sampleRate;
+    var length1 = Math.round(activeTime * context.sampleRate);
+    var length2 = Math.round((activeTime - 2*fadeTime) * context.sampleRate);
     var length = length1 + length2;
     var buffer = context.createBuffer(1, length, context.sampleRate);
     var p = buffer.getChannelData(0);
