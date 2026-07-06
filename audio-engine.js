@@ -38,6 +38,8 @@ class AIDJEngine {
     this.gainA = null;
     this.gainB = null;
     this.analyserNode = null;
+    this.dspActiveA = null;
+    this.dspActiveB = null;
     
     // IndexedDB Caching Database
     this.db = new DJDatabase();
@@ -180,18 +182,18 @@ class AIDJEngine {
       this.gainB.gain.setValueAtTime(0.0, this.audioCtx.currentTime);
       this.analyserNode.fftSize = 256;
       
-      // Connections: Deck -> PitchShifter -> Filter -> Gain -> Analyser -> Output
-      this.sourceA.connect(this.pitchShifterA.input);
-      this.pitchShifterA.output.connect(this.filterA);
+      // Connections: static paths from Filter onwards
       this.filterA.connect(this.gainA);
       this.gainA.connect(this.analyserNode);
       
-      this.sourceB.connect(this.pitchShifterB.input);
-      this.pitchShifterB.output.connect(this.filterB);
       this.filterB.connect(this.gainB);
       this.gainB.connect(this.analyserNode);
       
       this.analyserNode.connect(this.audioCtx.destination);
+      
+      // Dynamic route initialization (default to bypassed for standard speed)
+      this.connectDeckNodes('A', false);
+      this.connectDeckNodes('B', false);
       
       this.log("AI DJ Engine dual-deck independent filter mixer initialized.", "system");
     } catch (e) {
@@ -297,7 +299,7 @@ class AIDJEngine {
       }
       
       jumpTime = this.getSectionStartFromTrack(track, startSec);
-      activeDeck.currentTime = jumpTime;
+      this.seekDeckToTime(activeDeck, jumpTime);
       this.trackPlayStartTime = jumpTime;
       
       // Add to played chunks history
@@ -328,6 +330,52 @@ class AIDJEngine {
     this.activateSynthFallback();
   }
 
+  seekDeckToTime(deck, time) {
+    if (!deck) return;
+    try {
+      if (deck.readyState >= 1) {
+        deck.currentTime = time;
+      } else {
+        const onMetadata = () => {
+          deck.removeEventListener('loadedmetadata', onMetadata);
+          try {
+            deck.currentTime = time;
+          } catch (err) {
+            this.log(`Deferred seek to ${time}s failed: ${err.message}`, "warn");
+          }
+        };
+        deck.addEventListener('loadedmetadata', onMetadata);
+      }
+    } catch (e) {
+      this.log(`Immediate seek to ${time}s failed: ${e.message}`, "warn");
+    }
+  }
+  connectDeckNodes(deckName, useDSP) {
+    const source = deckName === 'A' ? this.sourceA : this.sourceB;
+    const shifter = deckName === 'A' ? this.pitchShifterA : this.pitchShifterB;
+    const filter = deckName === 'A' ? this.filterA : this.filterB;
+    const currentActiveKey = deckName === 'A' ? 'dspActiveA' : 'dspActiveB';
+    
+    if (!source || !shifter || !filter) return;
+    if (this[currentActiveKey] === useDSP) return;
+    
+    this[currentActiveKey] = useDSP;
+    this.log(`Dynamic DSP: Re-routing Deck ${deckName} (pitch-shifter: ${useDSP ? "ENGAGED" : "BYPASSED"})`, "system");
+    
+    try {
+      source.disconnect();
+      shifter.output.disconnect();
+    } catch (e) {
+      // Ignore
+    }
+    
+    if (useDSP) {
+      source.connect(shifter.input);
+      shifter.output.connect(filter);
+    } else {
+      source.connect(filter);
+    }
+  }
   play() {
     this.init();
     if (this.audioCtx.state === 'suspended') {
@@ -758,6 +806,8 @@ class AIDJEngine {
       inactiveDeck.src = targetTrack.url;
       inactiveDeck.load();
       
+      this.lazyAnalyzeTrack(targetTrack);
+      
       const onMetadataLoaded = async () => {
         clearTimeout(transitionTimeoutId);
         inactiveDeck.removeEventListener('loadedmetadata', onMetadataLoaded);
@@ -809,7 +859,7 @@ class AIDJEngine {
           }
         }
         
-        inactiveDeck.currentTime = jumpTime;
+        this.seekDeckToTime(inactiveDeck, jumpTime);
         this.trackPlayStartTime = jumpTime; // Reset slice start reference
         
         // Add to played chunks history to prevent repeats
@@ -820,8 +870,13 @@ class AIDJEngine {
         const effectiveBpm = this.getEffectiveBpm(targetTrack.id, targetTrack.bpm, this.heartRate, startSec);
         let rate = this.heartRate / effectiveBpm;
         rate = Math.max(0.80, Math.min(1.30, rate)); // Relaxed clamping to 0.80 - 1.30 to allow wider tempo matching
+        const inactiveDeckName = this.activeDeck === 'A' ? 'B' : 'A';
+        const useDSP = Math.abs(rate - 1.0) >= 0.01;
+        this.connectDeckNodes(inactiveDeckName, useDSP);
         inactiveDeck.playbackRate = rate;
-        this.updatePitchShifterForDeck(this.activeDeck === 'A' ? 'B' : 'A', rate);
+        if (useDSP) {
+          this.updatePitchShifterForDeck(inactiveDeckName, rate);
+        }
         
         // Silence inactive deck before play
         inactiveGain.gain.setValueAtTime(0.001, this.audioCtx.currentTime);
@@ -831,7 +886,7 @@ class AIDJEngine {
         inactiveFilter.frequency.setValueAtTime(20000, this.audioCtx.currentTime);
         
         inactiveDeck.play().then(() => {
-          inactiveDeck.currentTime = jumpTime; // Force cue again inside resolution to ensure browser respects it
+          this.seekDeckToTime(inactiveDeck, jumpTime); // Force cue again inside resolution to ensure browser respects it
           this.log(`AI DJ: Deck ${this.activeDeck === 'A' ? 'B' : 'A'} started at ${startSec.toUpperCase()} · style: [${crossfadeStyle.toUpperCase()}]`, "transition");
           // Use Gemini-chosen style if available
           const style = crossfadeStyle;
@@ -922,6 +977,7 @@ class AIDJEngine {
             // --- STYLE 5: TAPE STOP EFFECT ---
             // Ramps outgoing deck playbackRate to near 0.05 over 3 seconds
             // Disable pitch preservation on the outgoing deck to let the speed ramp change pitch naturally
+            this.connectDeckNodes(this.activeDeck, false);
             this.updatePitchShifterForDeck(this.activeDeck, 1.0);
             const steps = 30;
             const stepTime = 3000 / steps;
@@ -946,6 +1002,7 @@ class AIDJEngine {
             // --- STYLE 6: PITCH RISER ---
             // Ramps outgoing deck playbackRate up to 1.5x while highpassing it
             // Disable pitch preservation on the outgoing deck to let the speed ramp change pitch naturally
+            this.connectDeckNodes(this.activeDeck, false);
             this.updatePitchShifterForDeck(this.activeDeck, 1.0);
             const steps = 40;
             const stepTime = 3000 / steps;
@@ -1068,6 +1125,8 @@ class AIDJEngine {
       inactiveDeck.src = nextTrack.url;
       inactiveDeck.preload = "auto";
       inactiveDeck.load();
+      
+      this.lazyAnalyzeTrack(nextTrack);
     }
   }
 
@@ -1172,7 +1231,7 @@ class AIDJEngine {
       this.onStateChange();
     } else if (this.audioElement && this.audioElement.duration) {
       const targetTime = percent * this.audioElement.duration;
-      this.getActiveDeck().currentTime = targetTime;
+      this.seekDeckToTime(this.getActiveDeck(), targetTime);
       // Reset play start time to seek location so elapsed slicing starts counting fresh
       this.trackPlayStartTime = targetTime;
       this.log(`User seeked playhead to: ${Math.round(targetTime)}s (${Math.round(percent * 100)}%)`, "info");
@@ -1269,7 +1328,7 @@ class AIDJEngine {
       this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value || 0.8, 0.0, now, 0.8);
       
       setTimeout(() => {
-        activeDeck.currentTime = targetTime;
+        this.seekDeckToTime(activeDeck, targetTime);
         this.currentSection = match ? match.type : targetSection;
         
         const endNow = this.audioCtx.currentTime;
@@ -1355,10 +1414,21 @@ class AIDJEngine {
         this.startSynthLoop();
       }
     } else {
+      if (!this.isTransitioning) {
+        const useDSP = Math.abs(rate - 1.0) >= 0.01;
+        this.connectDeckNodes('A', useDSP);
+        this.connectDeckNodes('B', useDSP);
+      }
+      
       // Set playback rate on both decks so they match tempo seamlessly
       this.deckA.playbackRate = rate;
       this.deckB.playbackRate = rate;
-      this.updatePitchShifters(rate);
+      
+      const activeShifter = this.activeDeck === 'A' ? this.pitchShifterA : this.pitchShifterB;
+      const dspActive = this.activeDeck === 'A' ? this.dspActiveA : this.dspActiveB;
+      if (activeShifter && dspActive) {
+        this.updatePitchShifters(rate);
+      }
     }
     
     this.onStateChange();
@@ -1612,7 +1682,7 @@ class AIDJEngine {
       this.synthesizeRiser(1.5, () => {
         // Jump playhead directly to drop start
         const dropStartTime = this.getSectionStartFromTrack(this.currentTrack, 'drop');
-        activeDeck.currentTime = dropStartTime;
+        this.seekDeckToTime(activeDeck, dropStartTime);
         this.currentSection = 'drop';
         this.trackPlayStartTime = dropStartTime; // reset slice reference
         
@@ -1663,7 +1733,7 @@ class AIDJEngine {
       
       setTimeout(() => {
         const cooldownStart = this.getSectionStartFromTrack(this.currentTrack, 'cooldown');
-        activeDeck.currentTime = cooldownStart;
+        this.seekDeckToTime(activeDeck, cooldownStart);
         this.currentSection = 'cooldown';
         this.trackPlayStartTime = cooldownStart; // reset slice reference
         
