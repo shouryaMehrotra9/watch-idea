@@ -155,7 +155,42 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Slider change
+  let biometricThrottleTimeout = null;
   heartRateSlider.addEventListener('input', (e) => {
+    const bpm = parseInt(e.target.value);
+    
+    // Update the UI immediately for real-time responsiveness
+    bpmSliderVal.innerText = bpm;
+    watchBpmVal.innerText = bpm;
+    updateHeartAnimation(bpm);
+    
+    // Throttle the actual biometric update event sent to the engine
+    if (!biometricThrottleTimeout) {
+      biometricThrottleTimeout = setTimeout(() => {
+        const currentBpm = parseInt(heartRateSlider.value);
+        Pipeline.emit(EVENTS.BIOMETRIC_UPDATE, { bpm: currentBpm, source: 'simulator' });
+        
+        // Color code slider based on heart rate zones
+        if (currentBpm >= 150) {
+          heartRateSlider.className = "custom-slider sprint-active";
+          setActivePreset(presetSprint);
+        } else if (currentBpm >= 115) {
+          heartRateSlider.className = "custom-slider";
+          setActivePreset(presetSteady);
+        } else if (currentBpm >= 90) {
+          heartRateSlider.className = "custom-slider";
+          setActivePreset(presetWarmup);
+        } else {
+          heartRateSlider.className = "custom-slider";
+          setActivePreset(presetCooldown);
+        }
+        
+        biometricThrottleTimeout = null;
+      }, 100);
+    }
+  });
+
+  heartRateSlider.addEventListener('change', (e) => {
     const bpm = parseInt(e.target.value);
     triggerHeartRateChange(bpm);
   });
