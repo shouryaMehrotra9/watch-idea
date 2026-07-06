@@ -143,6 +143,9 @@ class AIDJEngine {
     
     try {
       this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume();
+      }
       
       // Disable browser native pitch preservation so our custom DSP pitch shifters can control it
       this.deckA.preservesPitch = false;

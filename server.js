@@ -143,7 +143,10 @@ const server = http.createServer((req, res) => {
       const end = parts[1] ? parseInt(parts[1], 10) : stats.size - 1;
       
       if (start >= stats.size || end >= stats.size) {
-        res.writeHead(416, { 'Content-Range': `bytes */${stats.size}` });
+        res.writeHead(416, {
+          'Content-Range': `bytes */${stats.size}`,
+          'Access-Control-Allow-Origin': '*'
+        });
         res.end();
         return;
       }
@@ -155,13 +158,19 @@ const server = http.createServer((req, res) => {
         'Content-Range': `bytes ${start}-${end}/${stats.size}`,
         'Accept-Ranges': 'bytes',
         'Content-Length': chunksize,
-        'Content-Type': mime
+        'Content-Type': mime,
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type'
       });
       file.pipe(res);
     } else {
       res.writeHead(200, {
         'Content-Length': stats.size,
-        'Content-Type': mime
+        'Content-Type': mime,
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type'
       });
       fs.createReadStream(filePath).pipe(res);
     }
