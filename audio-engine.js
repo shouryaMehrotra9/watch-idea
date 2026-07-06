@@ -1,7 +1,23 @@
 class AIDJEngine {
   constructor(onLogCallback, onStateChangeCallback) {
-    this.onLog = onLogCallback || console.log;
-    this.onStateChange = onStateChangeCallback || (() => {});
+    this.onLog = onLogCallback || ((msg, type = "info") => {
+      console.log(`[${type.toUpperCase()}] ${msg}`);
+      if (typeof Pipeline !== 'undefined' && typeof EVENTS !== 'undefined') {
+        Pipeline.emit(EVENTS.ENGINE_LOG, { message: msg, type: type });
+      }
+    });
+    this.onStateChange = onStateChangeCallback || (() => {
+      if (typeof Pipeline !== 'undefined' && typeof EVENTS !== 'undefined') {
+        Pipeline.emit(EVENTS.ENGINE_STATE_CHANGE, {
+          isPlaying: this.isPlaying,
+          currentTrack: this.currentTrack,
+          playbackRate: this.playbackRate,
+          currentSection: this.currentSection,
+          isTransitioning: this.isTransitioning,
+          isSynthFallbackActive: this.isSynthFallbackActive
+        });
+      }
+    });
     
     this.audioCtx = null;
     
@@ -48,6 +64,13 @@ class AIDJEngine {
     
     // Recently played history to prevent repetitive loops
     this.playedHistory = [];
+    this.playedChunksHistory = [];
+    
+    // Gemini AI Brain
+    this.geminiApiKey = localStorage.getItem('ai_dj_gemini_key') || null;
+    
+    // Chunk embedding in-memory cache (mirrors localStorage, avoids re-parse on hot path)
+    this.chunkEmbeddingCache = {};
     
     // Centralized Event listeners for both decks
     const setupDeckListeners = (deck, deckName) => {
@@ -63,6 +86,7 @@ class AIDJEngine {
     };
     setupDeckListeners(this.deckA, 'A');
     setupDeckListeners(this.deckB, 'B');
+    this.setupPipelineListeners();
   }
 
   setupPipelineListeners() {
@@ -203,7 +227,7 @@ class AIDJEngine {
 
   setTrack(track) {
     this.init();
-    
+    this.updateDynamicSliceDurations();
     this.updateTrackState(track);
     
     this.isSynthFallbackActive = false;
@@ -226,21 +250,43 @@ class AIDJEngine {
     activeGain.gain.setValueAtTime(0.8, this.audioCtx.currentTime);
     inactiveGain.gain.setValueAtTime(0.0, this.audioCtx.currentTime);
     
-    // Reset play start time for elapsed duration calculations
-    this.trackPlayStartTime = 0;
-    // Note: trackSessionCount is incremented in autoSwitchToTrack for transitions
-    // Only increment here when setTrack is called directly (initial load / upload)
-    if (!this.isTransitioning) {
-      this.trackSessionCount[track.id] = (this.trackSessionCount[track.id] || 0) + 1;
-    }
+    const onMetadata = () => {
+      activeDeck.removeEventListener('loadedmetadata', onMetadata);
+      
+      // Set initial cue point based on current heart rate pacing
+      let startSec = 'intro';
+      let jumpTime = 0;
+      if (this.heartRate >= 125) {
+        startSec = 'drop';
+      } else if (this.heartRate >= 110) {
+        startSec = 'verse';
+      }
+      
+      jumpTime = this.getSectionStartFromTrack(track, startSec);
+      activeDeck.currentTime = jumpTime;
+      this.trackPlayStartTime = jumpTime;
+      
+      // Add to played chunks history
+      this.playedChunksHistory.push({ trackId: track.id, startTime: jumpTime });
+      if (this.playedChunksHistory.length > 25) this.playedChunksHistory.shift();
+
+      // Note: trackSessionCount is incremented in autoSwitchToTrack for transitions
+      // Only increment here when setTrack is called directly (initial load / upload)
+      if (!this.isTransitioning) {
+        this.trackSessionCount[track.id] = (this.trackSessionCount[track.id] || 0) + 1;
+      }
+      
+      this.currentSection = startSec;
+      this.log(`Manual track load: Cueing '${track.title}' playhead to ${startSec.toUpperCase()} section at ${jumpTime}s to match ${this.heartRate} BPM pacing.`, "ai");
+      
+      // Lazy trigger dynamic AI analysis of this track
+      this.lazyAnalyzeTrack(track);
+      
+      this.updatePlaybackRate();
+      this.onStateChange();
+    };
     
-    this.currentSection = 'intro';
-    
-    // Lazy trigger dynamic AI analysis of this track
-    this.lazyAnalyzeTrack(track);
-    
-    this.updatePlaybackRate();
-    this.onStateChange();
+    activeDeck.addEventListener('loadedmetadata', onMetadata);
   }
 
   handleAudioError(e) {
@@ -312,8 +358,25 @@ class AIDJEngine {
     return upcoming.some(s => Math.abs(s.energy - targetEnergy) <= 0.20);
   }
 
+  updateDynamicSliceDurations() {
+    if (this.heartRate >= 145) {
+      // Peak Zone: Megamix Mode! Play short 24s-36s energetic drop slices
+      this.targetSliceDuration = 24;
+      this.maxTrackPlayDuration = 36;
+    } else if (this.heartRate >= 110) {
+      // Cardio Zone: Balanced mixing (60s-90s radio-style slices)
+      this.targetSliceDuration = 60;
+      this.maxTrackPlayDuration = 90;
+    } else {
+      // Warmup/Recovery: Flow state. Play long/full songs (3-4 minutes)
+      this.targetSliceDuration = 180;
+      this.maxTrackPlayDuration = 240;
+    }
+  }
+
   setHeartRate(bpm) {
     this.heartRate = bpm;
+    this.updateDynamicSliceDurations();
     
     // Determine the target zone for the new heart rate
     let targetZone = 'warmup';
@@ -355,92 +418,83 @@ class AIDJEngine {
 
   autoSwitchToZone(targetZone, bpm) {
     const tracksPool = window.TRACKS || [];
+    if (tracksPool.length === 0) return;
     
-    // 1. Get all tracks in the target zone
-    const zoneTracks = tracksPool.filter(t => t.zone === targetZone);
-    if (zoneTracks.length === 0) {
-      this.log(`No track in library found matching zone '${targetZone}'.`, "warn");
-      this.updatePlaybackRate();
-      return;
-    }
-    
-    // 2. Filter out current track and immediate previous track (strict No-Prev-Song clause)
+    // Filter out current track and immediate previous track (strict No-Prev-Song clause)
     const currentId = this.currentTrack ? this.currentTrack.id : null;
     const prevId = this.previousTrackId;
-    let candidates = zoneTracks.filter(t => t.id !== currentId && t.id !== prevId);
+    let candidates = tracksPool.filter(t => t.id !== currentId && t.id !== prevId);
+    if (candidates.length === 0) candidates = tracksPool;
     
     // 3. Try to find candidates that have NOT been played recently (not in playedHistory)
     let freshCandidates = candidates.filter(t => !this.playedHistory.includes(t.id));
+    if (freshCandidates.length === 0) freshCandidates = candidates;
     
-    // Custom Compatibility Match Score: combines BPM speed matching (60%) and section energy level matching (40%)
+    // Custom Compatibility Match Score: combines BPM speed matching (40%) and chunk energy level matching (60%)
     const targetEnergy = targetZone === 'peak' ? 0.95 : (targetZone === 'cardio' ? 0.75 : 0.45);
-    const playSection = bpm >= 125 ? 'drop' : (bpm >= 110 ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
-      // Data Science Heuristic: Weighted multi-dimensional match
-      const sectionEnergy = (t.sections && t.sections[playSection] && t.sections[playSection].energy) || t.energy || 0.5;
+      // Find the best chunk in this candidate track that matches targetEnergy AND has not been played recently
+      let bestChunkDiff = 1.0;
+      if (t.chunks && t.chunks.length > 0) {
+        for (const c of t.chunks) {
+          const isPlayed = this.playedChunksHistory.some(h => h.trackId === t.id && h.startTime === c.startTime);
+          if (isPlayed) continue;
+          const diff = Math.abs(c.vector[0] - targetEnergy); // Dimension 0 = RMS energy
+          if (diff < bestChunkDiff) bestChunkDiff = diff;
+        }
+      } else {
+        // Fallback: check global energy
+        bestChunkDiff = Math.abs((t.energy || 0.5) - targetEnergy);
+      }
       
-      // 1. BPM Proximity (Weight: 50%) - How much do we have to stretch the song?
-      const bpmDiff = Math.abs(t.bpm - bpm);
-      const bpmScore = Math.min(100, (bpmDiff / 20) * 100); // 0 error at 0 diff, 100 error at 20 bpm diff
+      const targetSection = targetZone === 'peak' ? 'drop' : (targetZone === 'cardio' ? 'verse' : 'intro');
+      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, bpm, targetSection);
+      const bpmDiff = Math.abs(effectiveBpm - bpm);
+      const bpmScore = Math.min(100, (bpmDiff / 25) * 100); // 0 error at 0 diff, 100 error at 25 bpm diff
+      const energyScore = bestChunkDiff * 100;
       
-      // 2. Energy Alignment (Weight: 40%) - Does the mood match the heart rate?
-      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
-      const energyScore = energyDiff * 100;
-      
-      // 3. Variety Bonus (Weight: 10%) - Slightly penalize tracks that were played recently
       const historyIndex = this.playedHistory.indexOf(t.id);
       const varietyPenalty = historyIndex !== -1 ? (historyIndex / this.playedHistory.length) * 20 : 0;
       
-      return (bpmScore * 0.5) + (energyScore * 0.4) + varietyPenalty;
+      return (bpmScore * 0.4) + (energyScore * 0.6) + varietyPenalty;
     };
     
     let targetTrack = null;
     if (freshCandidates.length > 0) {
-      // Sort fresh candidates by their weighted AI match score (lower is better)
       freshCandidates.sort((a, b) => getMatchScore(a) - getMatchScore(b));
       targetTrack = freshCandidates[0];
-    } else if (candidates.length > 0) {
-      // All candidates are in history. Pick the match that is played least recently (lowest index)
+    } else {
       candidates.sort((a, b) => {
         const idxA = this.playedHistory.indexOf(a.id);
         const idxB = this.playedHistory.indexOf(b.id);
         return idxA - idxB;
       });
       targetTrack = candidates[0];
-    } else {
-      // Extreme fallback: relax strict previous track exclusion, but still exclude current track
-      let fallbackCandidates = zoneTracks.filter(t => t.id !== currentId);
-      if (fallbackCandidates.length > 0) {
-        fallbackCandidates.sort((a, b) => getMatchScore(a) - getMatchScore(b));
-        targetTrack = fallbackCandidates[0];
-      } else if (zoneTracks.length > 0) {
-        // Only 1 track in zone and it IS the current one — take it (repeat)
-        targetTrack = zoneTracks[0];
-      }
-      // If zoneTracks is empty, targetTrack remains null and the caller logs a warning
     }
     
     if (targetTrack) {
-      this.autoSwitchToTrack(targetTrack, targetZone, false); // False = smooth automatic crossfade (5s)
+      this.autoSwitchToTrack(targetTrack, targetZone, false); // False = automatic transition
     } else {
       this.log(`No suitable track found for zone '${targetZone}'.`, "warn");
       this.updatePlaybackRate();
     }
   }
 
-  autoSwitchToTrack(targetTrack, targetZone, isManual = false) {
+  autoSwitchToTrack(targetTrack, targetZone, isManual = false, styleOverride = null) {
     if (this.isTransitioning) return;
     this.isTransitioning = true;
     
     this.init(); // Ensure audioCtx is initialized
     
-    const crossfadeTime = isManual ? 4.0 : 8.0; // Slower, extended crossfade (4s for manual, 8s for auto)
+    const crossfadeTime = isManual ? 8.0 : 15.0; // Slower, extended crossfade (8s for manual, 15s for auto)
     
     // Choose a different DJ transition style each time to keep the mix dynamic
-    const styles = ['filter_sweep', 'tempo_slam', 'echo_out', 'bass_cut'];
-    const availableStyles = styles.filter(s => s !== this.lastTransitionStyle);
-    const style = availableStyles[Math.floor(Math.random() * availableStyles.length)];
+    const styles = ['filter_sweep', 'tempo_slam', 'echo_out', 'bass_cut', 'tape_stop', 'pitch_riser', 'dramatic_swell'];
+    const style = styleOverride || (() => {
+      const availableStyles = styles.filter(s => s !== this.lastTransitionStyle);
+      return availableStyles[Math.floor(Math.random() * availableStyles.length)];
+    })();
     this.lastTransitionStyle = style;
     
     this.log(`AI DJ TRANSITION STYLE: Engaging '${style.toUpperCase()}' (${crossfadeTime}s crossfade) connecting current track to '${targetTrack.title}'`, "transition");
@@ -479,66 +533,90 @@ class AIDJEngine {
       const activeFilter = this.getActiveFilter();
       const inactiveFilter = this.getInactiveFilter();
       
+      // Set safety timeout to prevent permanent transition lockups (e.g. 404 errors)
+      const transitionTimeoutId = setTimeout(() => {
+        if (this.isTransitioning) {
+          this.log(`Transition to '${targetTrack.title}' timed out (loadedmetadata did not fire in 8s). Cancelling transition.`, "warn");
+          this.isTransitioning = false;
+          inactiveDeck.removeEventListener('loadedmetadata', onMetadataLoaded);
+          inactiveDeck.removeEventListener('error', onMetadataError);
+        }
+      }, 8000);
+
+      const onMetadataError = (e) => {
+        clearTimeout(transitionTimeoutId);
+        this.log(`Failed to load audio for '${targetTrack.title}' (404 Not Found or format unsupported). Cancelling transition.`, "warn");
+        this.isTransitioning = false;
+        inactiveDeck.removeEventListener('loadedmetadata', onMetadataLoaded);
+        inactiveDeck.removeEventListener('error', onMetadataError);
+      };
+
       // Load target track on the inactive deck
       inactiveDeck.src = targetTrack.url;
       inactiveDeck.load();
       
-      const onMetadataLoaded = () => {
+      const onMetadataLoaded = async () => {
+        clearTimeout(transitionTimeoutId);
         inactiveDeck.removeEventListener('loadedmetadata', onMetadataLoaded);
+        inactiveDeck.removeEventListener('error', onMetadataError);
         
         // Logical section starting point based on heart rate intensity & play count rotation
         let startSec = 'intro';
         let jumpTime = 0;
+        let crossfadeStyle = style; // May be overridden by Gemini
         
-        // Register play count to rotate sections (Play different parts before repeating drops)
-        // Increment here (the single source of truth for auto-transitions); setTrack skips this during transitions.
+        // Register play count (single source of truth; setTrack skips during transitions)
         this.trackSessionCount[targetTrack.id] = (this.trackSessionCount[targetTrack.id] || 0) + 1;
         const playCount = this.trackSessionCount[targetTrack.id];
         const rotation = playCount % 3;
-        
         const getSectionStart = (type) => this.getSectionStartFromTrack(targetTrack, type);
         
-        if (this.heartRate >= 125) { // Sprint Peak or High Cardio
-          if (rotation === 1) {
-            startSec = 'drop';
-            jumpTime = getSectionStart('drop');
-          } else if (rotation === 2) {
-            startSec = 'verse';
-            jumpTime = getSectionStart('verse');
+        // ── STAGE 2: GEMINI AI BRAIN picks the best chunk + crossfade style ──────────
+        // Ask Gemini asynchronously; the result resolves before we set currentTime
+        // because onMetadataLoaded is itself called inside an async IIFE below.
+        const geminiResult = await this.askGeminiForBestChunk(targetTrack, activeDeck.currentTime);
+        
+        if (geminiResult) {
+          jumpTime       = geminiResult.jumpTime;
+          startSec       = this.getSectionTypeAtTime(targetTrack, jumpTime);
+          crossfadeStyle = geminiResult.transitionStyle || crossfadeStyle;
+          this.log(`[GEMINI] → '${targetTrack.title}' t=${jumpTime.toFixed(1)}s §=${startSec} style=${crossfadeStyle.toUpperCase()} | ${geminiResult.reason}`, "ai");
+        } else {
+          // ── FALLBACK A: cosine similarity over chunk embeddings ──────────────────
+          const cosineMatch = this.findBestChunkByCosine(targetTrack, activeDeck.currentTime);
+          if (cosineMatch) {
+            jumpTime = cosineMatch.startTime;
+            startSec = this.getSectionTypeAtTime(targetTrack, jumpTime);
+            this.log(`[EMBED] Cosine match → '${targetTrack.title}' t=${jumpTime.toFixed(1)}s (sim=${cosineMatch.similarity.toFixed(3)})`, "ai");
           } else {
-            startSec = 'intro';
-            jumpTime = getSectionStart('intro');
-          }
-        } else if (this.heartRate >= 110) { // Steady Cardio
-          if (rotation === 1) {
-            startSec = 'verse';
-            jumpTime = getSectionStart('verse');
-          } else if (rotation === 2) {
-            startSec = 'drop';
-            jumpTime = getSectionStart('drop');
-          } else {
-            startSec = 'intro';
-            jumpTime = getSectionStart('intro');
-          }
-        } else { // Warmup / Recovery
-          if (rotation === 1) {
-            startSec = 'intro';
-            jumpTime = getSectionStart('intro');
-          } else if (rotation === 2) {
-            startSec = 'verse';
-            jumpTime = getSectionStart('verse');
-          } else {
-            startSec = 'cooldown';
-            jumpTime = getSectionStart('cooldown');
+            // ── FALLBACK B: section-table rotation (legacy) ────────────────────────
+            if (this.heartRate >= 125) {
+              if (rotation === 1)      { startSec = 'drop';     jumpTime = getSectionStart('drop'); }
+              else if (rotation === 2) { startSec = 'verse';    jumpTime = getSectionStart('verse'); }
+              else                     { startSec = 'intro';    jumpTime = getSectionStart('intro'); }
+            } else if (this.heartRate >= 110) {
+              if (rotation === 1)      { startSec = 'verse';    jumpTime = getSectionStart('verse'); }
+              else if (rotation === 2) { startSec = 'drop';     jumpTime = getSectionStart('drop'); }
+              else                     { startSec = 'intro';    jumpTime = getSectionStart('intro'); }
+            } else {
+              if (rotation === 1)      { startSec = 'intro';    jumpTime = getSectionStart('intro'); }
+              else if (rotation === 2) { startSec = 'verse';    jumpTime = getSectionStart('verse'); }
+              else                     { startSec = 'cooldown'; jumpTime = getSectionStart('cooldown'); }
+            }
           }
         }
         
         inactiveDeck.currentTime = jumpTime;
         this.trackPlayStartTime = jumpTime; // Reset slice start reference
         
+        // Add to played chunks history to prevent repeats
+        this.playedChunksHistory.push({ trackId: targetTrack.id, startTime: jumpTime });
+        if (this.playedChunksHistory.length > 25) this.playedChunksHistory.shift();
+        
         // Match playbackRate immediately on load
-        let rate = this.heartRate / targetTrack.bpm;
-        rate = Math.max(0.90, Math.min(1.15, rate)); // Clamped tightly to 0.90 - 1.15 to prevent chipmunk speed
+        const effectiveBpm = this.getEffectiveBpm(targetTrack.id, targetTrack.bpm, this.heartRate, startSec);
+        let rate = this.heartRate / effectiveBpm;
+        rate = Math.max(0.80, Math.min(1.30, rate)); // Relaxed clamping to 0.80 - 1.30 to allow wider tempo matching
         inactiveDeck.playbackRate = rate;
         
         // Silence inactive deck before play
@@ -549,7 +627,10 @@ class AIDJEngine {
         inactiveFilter.frequency.setValueAtTime(20000, this.audioCtx.currentTime);
         
         inactiveDeck.play().then(() => {
-          this.log(`AI DJ: Deck ${this.activeDeck === 'A' ? 'B' : 'A'} started playing at ${startSec.toUpperCase()}. executing crossfade style: [${style.toUpperCase()}]`, "transition");
+          inactiveDeck.currentTime = jumpTime; // Force cue again inside resolution to ensure browser respects it
+          this.log(`AI DJ: Deck ${this.activeDeck === 'A' ? 'B' : 'A'} started at ${startSec.toUpperCase()} · style: [${crossfadeStyle.toUpperCase()}]`, "transition");
+          // Use Gemini-chosen style if available
+          const style = crossfadeStyle;
           
           const fadeNow = this.audioCtx.currentTime;
           
@@ -564,7 +645,7 @@ class AIDJEngine {
             
             activeGain.gain.cancelScheduledValues(fadeNow);
             activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.exponentialRampToValueAtTime(0.001, fadeNow + crossfadeTime);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
             
             // Incoming deck low-passed to introduce melody first, opening up fully by the end
             inactiveFilter.type = 'lowpass';
@@ -599,7 +680,7 @@ class AIDJEngine {
             
             activeGain.gain.cancelScheduledValues(fadeNow);
             activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.exponentialRampToValueAtTime(0.001, fadeNow + crossfadeTime);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
             
             inactiveGain.gain.cancelScheduledValues(fadeNow);
             inactiveGain.gain.setValueAtTime(0.001, fadeNow);
@@ -622,7 +703,7 @@ class AIDJEngine {
               echoTime += beatDuration;
               currentVolume *= 0.65; // decay volume
             }
-            activeGain.gain.exponentialRampToValueAtTime(0.001, fadeNow + crossfadeTime);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
             
             // Low-pass filter sweeps down progressively to sound muffled/cavernous on echo tail
             activeFilter.type = 'lowpass';
@@ -643,11 +724,84 @@ class AIDJEngine {
             
             activeGain.gain.cancelScheduledValues(fadeNow);
             activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.exponentialRampToValueAtTime(0.001, fadeNow + crossfadeTime);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
             
             inactiveGain.gain.cancelScheduledValues(fadeNow);
             inactiveGain.gain.setValueAtTime(0.001, fadeNow);
             inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+          } else if (style === 'tape_stop') {
+            // --- STYLE 5: TAPE STOP EFFECT ---
+            // Ramps outgoing deck playbackRate to near 0.05 over 3 seconds
+            const steps = 30;
+            const stepTime = 3000 / steps;
+            let currentStep = 0;
+            const startRate = activeDeck.playbackRate;
+            const intervalId = setInterval(() => {
+              currentStep++;
+              const progress = currentStep / steps;
+              if (activeDeck && activeDeck.play) {
+                activeDeck.playbackRate = startRate - (startRate - 0.05) * progress;
+              }
+              if (currentStep >= steps) {
+                clearInterval(intervalId);
+              }
+            }, stepTime);
+            
+            activeGain.gain.cancelScheduledValues(fadeNow);
+            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + 3.0);
+            
+            // Fade in incoming deck
+            inactiveGain.gain.cancelScheduledValues(fadeNow);
+            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
+            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+          } else if (style === 'pitch_riser') {
+            // --- STYLE 6: PITCH RISER ---
+            // Ramps outgoing deck playbackRate up to 1.5x while highpassing it
+            const steps = 40;
+            const stepTime = 3000 / steps;
+            let currentStep = 0;
+            const startRate = activeDeck.playbackRate;
+            const intervalId = setInterval(() => {
+              currentStep++;
+              const progress = currentStep / steps;
+              if (activeDeck && activeDeck.play) {
+                activeDeck.playbackRate = startRate + (1.5 - startRate) * progress;
+              }
+              if (currentStep >= steps) {
+                clearInterval(intervalId);
+              }
+            }, stepTime);
+            
+            activeFilter.type = 'highpass';
+            activeFilter.frequency.cancelScheduledValues(fadeNow);
+            activeFilter.frequency.setValueAtTime(80, fadeNow);
+            activeFilter.frequency.exponentialRampToValueAtTime(4000, fadeNow + 3.0);
+            
+            activeGain.gain.cancelScheduledValues(fadeNow);
+            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + 3.0);
+            
+            // Fade in incoming deck
+            inactiveGain.gain.cancelScheduledValues(fadeNow);
+            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
+            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+          } else if (style === 'dramatic_swell') {
+            // --- STYLE 7: DRAMATIC FILTER SWELL ---
+            // Outgoing deck fades out quickly
+            activeGain.gain.cancelScheduledValues(fadeNow);
+            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
+            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + 3.0);
+            
+            // Incoming deck highpassed, then sweeps down to normal
+            inactiveFilter.type = 'highpass';
+            inactiveFilter.frequency.cancelScheduledValues(fadeNow);
+            inactiveFilter.frequency.setValueAtTime(2000, fadeNow);
+            inactiveFilter.frequency.exponentialRampToValueAtTime(20, fadeNow + 6.0);
+            
+            inactiveGain.gain.cancelScheduledValues(fadeNow);
+            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
+            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + 6.0);
           }
           
           // White noise riser during crossfade
@@ -658,6 +812,7 @@ class AIDJEngine {
           setTimeout(() => {
             // Pause the old deck once fully faded out
             activeDeck.pause();
+            activeDeck.playbackRate = 1.0; // Reset speed of outgoing deck for clean preloads
             
             // Swap active deck reference
             this.updateTrackState(targetTrack);
@@ -698,6 +853,7 @@ class AIDJEngine {
       };
       
       inactiveDeck.addEventListener('loadedmetadata', onMetadataLoaded);
+      inactiveDeck.addEventListener('error', onMetadataError);
     }
   }
 
@@ -717,8 +873,11 @@ class AIDJEngine {
     const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
-      const sectionEnergy = (t.sections && t.sections[playSection] && t.sections[playSection].energy) || t.energy || 0.5;
-      const bpmDiff = Math.abs(t.bpm - targetBpm);
+      const normalizedSecs = this.getNormalizedSections(t);
+      const matchedSec = normalizedSecs.find(s => s.type === playSection);
+      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
+      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, targetBpm, playSection);
+      const bpmDiff = Math.abs(effectiveBpm - targetBpm);
       const energyDiff = Math.abs(sectionEnergy - targetEnergy);
       return (bpmDiff * 0.5) + (energyDiff * 40);
     };
@@ -778,8 +937,11 @@ class AIDJEngine {
     const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
-      const sectionEnergy = (t.sections && t.sections[playSection] && t.sections[playSection].energy) || t.energy || 0.5;
-      const bpmDiff = Math.abs(t.bpm - targetBpm);
+      const normalizedSecs = this.getNormalizedSections(t);
+      const matchedSec = normalizedSecs.find(s => s.type === playSection);
+      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
+      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, targetBpm, playSection);
+      const bpmDiff = Math.abs(effectiveBpm - targetBpm);
       const energyDiff = Math.abs(sectionEnergy - targetEnergy);
       return (bpmDiff * 0.6) + (energyDiff * 100 * 0.4);
     };
@@ -857,6 +1019,14 @@ class AIDJEngine {
 
   checkIntraSongPacing(bpm) {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
+    
+    // Settling Buffer Guard: Wait 12 seconds after any song load or internal section jump
+    const activeDeck = this.getActiveDeck();
+    const playhead = activeDeck.currentTime;
+    const elapsedSinceSongStart = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
+    if (elapsedSinceSongStart < 12.0) {
+      return; // Skip pacing checks to let the transition finish settling and allow playhead buffer to align
+    }
     
     const time = this.getActiveDeck().currentTime;
     const secInfo = this.getCurrentSectionInfo(time);
@@ -949,13 +1119,35 @@ class AIDJEngine {
     }
   }
 
+  getEffectiveBpm(trackId, trackBpm, targetBpm, currentSection = 'intro') {
+    if (!trackBpm || !targetBpm) return trackBpm || 120;
+    
+    const ratio = targetBpm / trackBpm;
+    
+    // Universal DJ Constraint: Double-time scaling (ratio >= 1.45) is strictly allowed ONLY during the song's drop section.
+    // If the playhead wanders into the intro, verse, or cooldown, the effective BPM reverts to native, forcing an immediate mismatch switch.
+    if (ratio >= 1.45 && currentSection !== 'drop') {
+      return trackBpm;
+    }
+    
+    // Check if target is close to double time (ratio >= 1.45)
+    if (targetBpm / trackBpm >= 1.45) {
+      return trackBpm * 2;
+    }
+    // Check if target is close to half time (ratio <= 0.75)
+    if (targetBpm / trackBpm <= 0.75) {
+      return trackBpm / 2;
+    }
+    return trackBpm;
+  }
+
   updatePlaybackRate() {
     if (!this.currentTrack) return;
     
-    // Calculate speed factor to match heart rate
-    // Clamp playback rate between 0.90x and 1.15x to keep it musical and avoid chipmunk vocals
-    let rate = this.heartRate / this.currentTrack.bpm;
-    rate = Math.max(0.90, Math.min(1.15, rate));
+    // Calculate speed factor using harmonic effective BPM to support double-time / half-time mixes
+    const effectiveBpm = this.getEffectiveBpm(this.currentTrack.id, this.currentTrack.bpm, this.heartRate, this.currentSection);
+    let rate = this.heartRate / effectiveBpm;
+    rate = Math.max(0.80, Math.min(1.30, rate));
     
     this.playbackRate = rate;
     
@@ -1024,6 +1216,14 @@ class AIDJEngine {
   checkDynamicEnergyMismatch() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
+    // Settling Buffer Guard: Wait 12 seconds after any song load or internal section jump
+    const activeDeck = this.getActiveDeck();
+    const playhead = activeDeck.currentTime;
+    const elapsedSinceSongStart = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
+    if (elapsedSinceSongStart < 12.0) {
+      return; // Skip pacing checks to let the transition finish settling
+    }
+    
     // Check if transition is blocked by cooldown period
     const now = Date.now() / 1000;
     const elapsedSinceTransition = now - this.lastTransitionTime;
@@ -1046,6 +1246,14 @@ class AIDJEngine {
   checkTempoMismatch() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
+    // Settling Buffer Guard: Wait 12 seconds after any song load or internal section jump
+    const activeDeck = this.getActiveDeck();
+    const playhead = activeDeck.currentTime;
+    const elapsedSinceSongStart = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
+    if (elapsedSinceSongStart < 12.0) {
+      return; // Skip pacing checks to let the transition finish settling
+    }
+    
     // Check transition cooldown
     const now = Date.now() / 1000;
     const elapsedSinceTransition = now - this.lastTransitionTime;
@@ -1053,23 +1261,26 @@ class AIDJEngine {
       return;
     }
     
-    const requiredRate = this.heartRate / this.currentTrack.bpm;
+    const effectiveBpm = this.getEffectiveBpm(this.currentTrack.id, this.currentTrack.bpm, this.heartRate, this.currentSection);
+    const requiredRate = this.heartRate / effectiveBpm;
     
-    // If the required rate is outside our 0.90 - 1.15 clamp range, check if a better track exists
-    if (requiredRate < 0.90 || requiredRate > 1.15) {
+    // If the required rate is outside our 0.80 - 1.30 clamp range, check if a better track exists
+    if (requiredRate < 0.80 || requiredRate > 1.30) {
       const tracksPool = window.TRACKS || [];
-      const currentMismatch = Math.abs(this.heartRate - this.currentTrack.bpm);
+      const currentMismatch = Math.abs(this.heartRate - effectiveBpm);
       
       const currentId = this.currentTrack.id;
       const prevId = this.previousTrackId;
+      const targetSection = this.heartRate >= 125 ? 'drop' : (this.heartRate >= 110 ? 'verse' : 'intro');
       const betterMatchExists = tracksPool.some(t => {
         if (t.id === currentId || t.id === prevId) return false;
-        const tMismatch = Math.abs(this.heartRate - t.bpm);
+        const tEffective = this.getEffectiveBpm(t.id, t.bpm, this.heartRate, targetSection);
+        const tMismatch = Math.abs(this.heartRate - tEffective);
         return tMismatch < currentMismatch;
       });
       
       if (betterMatchExists) {
-        this.log(`AI DJ Pacing: Tempo mismatch detected (${requiredRate.toFixed(2)}x is outside 0.90x-1.15x bounds) on '${this.currentTrack.title}'. A better matched track exists. Transitioning to maintain runner pacing...`, "ai");
+        this.log(`AI DJ Pacing: Tempo mismatch detected (${requiredRate.toFixed(2)}x is outside 0.80x-1.30x bounds) on '${this.currentTrack.title}'. A better matched track exists. Transitioning to maintain runner pacing...`, "ai");
         this.nextTrack();
       }
     }
@@ -1079,8 +1290,8 @@ class AIDJEngine {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
     // Predictive Loading: If we are 15s away from a potential transition, pre-buffer the next best track
-    const time = this.getActiveDeck().currentTime;
-    const elapsed = time - this.trackPlayStartTime;
+    let time = this.getActiveDeck().currentTime;
+    let elapsed = time - this.trackPlayStartTime;
     const isApproachingThreshold = elapsed >= this.targetSliceDuration - 20;
     
     if (isApproachingThreshold && !this.isPreloading) {
@@ -1098,10 +1309,18 @@ class AIDJEngine {
     }
     if (this.isTransitioning) return;
     
-    const time = this.getActiveDeck().currentTime;
+    time = this.getActiveDeck().currentTime;
     const duration = this.getActiveDeck().duration;
-    const elapsed = time - this.trackPlayStartTime;
-    const crossfadeTime = 8.0; // 8.0s extended crossfade for auto mixes
+    elapsed = time - this.trackPlayStartTime;
+    const crossfadeTime = this.heartRate >= 145 ? 6.0 : 12.0; // Matches dynamic transition durations
+    
+    // Guard: Force the track to play for a minimum duration to prevent rapid 8s track-hopping
+    const minPlayTime = Math.min(30, this.targetSliceDuration * 0.6);
+    const isApproachingFileEnd = duration && (time >= duration - 4.0);
+    
+    if (elapsed < minPlayTime && !isApproachingFileEnd) {
+      return; // Under minimum play time cooldown, skip evaluation
+    }
     
     // Determine current section end time
     const secInfo = this.getCurrentSectionInfo(time);
@@ -1111,7 +1330,6 @@ class AIDJEngine {
     // OR if the song is about to end naturally, OR if the maximum track duration has been exceeded.
     const isSliceTimeMet = elapsed >= this.targetSliceDuration - crossfadeTime;
     const isApproachingSectionEnd = sectionEnd && (time >= sectionEnd - crossfadeTime);
-    const isApproachingFileEnd = duration && (time >= duration - crossfadeTime);
     const isMaxTimeMet = elapsed >= this.maxTrackPlayDuration - crossfadeTime;
     
     // Analyze if the next section is a mismatch for the runner's heart rate
@@ -1132,7 +1350,7 @@ class AIDJEngine {
     }
     
     const shouldTransition = (isSliceTimeMet && isApproachingSectionEnd) || 
-                             (isApproachingSectionEnd && isNextSectionMismatch && !this.hasUpcomingMatchingSection(time, targetEnergy)) || 
+                             (isApproachingSectionEnd && isNextSectionMismatch) || 
                              isMaxTimeMet ||
                              isApproachingFileEnd;
     
@@ -1198,9 +1416,13 @@ class AIDJEngine {
         this.currentSection = 'drop';
         this.trackPlayStartTime = dropStartTime; // reset slice reference
         
+        // Add to played chunks history to prevent repeats
+        this.playedChunksHistory.push({ trackId: this.currentTrack.id, startTime: dropStartTime });
+        if (this.playedChunksHistory.length > 25) this.playedChunksHistory.shift();
+        
         // Reset filter
         const dropNow = this.audioCtx.currentTime;
-        activeFilter.cancelScheduledValues(dropNow);
+        activeFilter.frequency.cancelScheduledValues(dropNow);
         activeFilter.type = 'lowpass';
         activeFilter.frequency.setValueAtTime(20000, dropNow);
         
@@ -1245,9 +1467,13 @@ class AIDJEngine {
         this.currentSection = 'cooldown';
         this.trackPlayStartTime = cooldownStart; // reset slice reference
         
+        // Add to played chunks history to prevent repeats
+        this.playedChunksHistory.push({ trackId: this.currentTrack.id, startTime: cooldownStart });
+        if (this.playedChunksHistory.length > 25) this.playedChunksHistory.shift();
+        
         // Slowly release filter
         const coolNow = this.audioCtx.currentTime;
-        activeFilter.cancelScheduledValues(coolNow);
+        activeFilter.frequency.cancelScheduledValues(coolNow);
         activeFilter.frequency.exponentialRampToValueAtTime(3000, coolNow + 2.0);
         
         this.isTransitioning = false;
@@ -1561,17 +1787,26 @@ class AIDJEngine {
   }
 
   async lazyAnalyzeTrack(track) {
-    if (track.isAnalyzed || track.url.startsWith('blob:')) return;
+    if (track.isAnalyzed || track.isAnalyzing || track.url.startsWith('blob:')) return;
     
     // Check persistence cache first
     const cached = localStorage.getItem(`ai_dj_analysis_${track.id}`);
     if (cached) {
       try {
         const data = JSON.parse(cached);
-        track.bpm = data.bpm;
+        track.bpm      = data.bpm;
         track.sections = data.sections;
+        // Restore chunk embeddings (Float32Arrays serialized as plain number arrays)
+        if (data.chunks && data.chunks.length > 0) {
+          track.chunks = data.chunks.map(c => ({
+            startTime: c.startTime,
+            endTime:   c.endTime,
+            vector:    new Float32Array(c.vector)
+          }));
+          this.log(`[CACHE] Restored ${track.chunks.length} chunk embeddings for '${track.title}'`, "system");
+        }
         track.isAnalyzed = true;
-        this.log(`AI DJ Brain: Restored analysis for '${track.title}' from local storage cache.`, "system");
+        this.log(`[CACHE] Restored full analysis for '${track.title}' from localStorage`, "system");
         this.updatePlaybackRate();
         this.onStateChange();
         return;
@@ -1581,16 +1816,27 @@ class AIDJEngine {
     }
 
     try {
-      track.isAnalyzed = true;
+      track.isAnalyzing = true;
       await this.loadAndAnalyzeTrack(track);
+      track.isAnalyzed = true;
       
-      // Save to persistence cache
-      localStorage.setItem(`ai_dj_analysis_${track.id}`, JSON.stringify({
-        bpm: track.bpm,
-        sections: track.sections
-      }));
+      // Persist to localStorage (serialize Float32Arrays → plain arrays for JSON)
+      if (track.chunks) {
+        const chunksForCache = track.chunks.map(c => ({
+          startTime: c.startTime,
+          endTime:   c.endTime,
+          vector:    Array.from(c.vector)
+        }));
+        localStorage.setItem(`ai_dj_analysis_${track.id}`, JSON.stringify({
+          bpm:      track.bpm,
+          sections: track.sections,
+          chunks:   chunksForCache
+        }));
+      }
     } catch (e) {
-      // fallback metadata remains active
+      this.log(`Lazy analysis failed for '${track.title}': ${e.message}`, "warn");
+    } finally {
+      track.isAnalyzing = false;
     }
   }
 
@@ -1618,7 +1864,7 @@ class AIDJEngine {
   }
 
   async loadAndAnalyzeTrack(track) {
-    this.log(`AI DJ Brain: Fetching and dynamically analyzing audio buffer for '${track.title}'...`, "ai");
+    this.log(`AI DJ Brain: Fetching and analyzing '${track.title}'...`, "ai");
     try {
       const response = await fetch(track.url);
       if (!response.ok) throw new Error(`Fetch failed: ${response.status}`);
@@ -1629,12 +1875,18 @@ class AIDJEngine {
       }
       
       const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
-      const analysis = this.analyzeAudioBuffer(audioBuffer);
+      const analysis    = this.analyzeAudioBuffer(audioBuffer);
       
-      track.bpm = analysis.bpm;
+      track.bpm      = analysis.bpm;
       track.sections = analysis.sections;
+      track.chunks   = analysis.chunks;
       
-      this.log(`[AI Analysis] Dynamic analysis complete for '${track.title}'. Real BPM: ${analysis.bpm}. Peak Drop found at ${analysis.sections.drop.start}s.`, "ai");
+      // Fix: sections is an array — use .find() not .drop.start
+      const dropSec  = Array.isArray(analysis.sections)
+        ? analysis.sections.find(s => s.type === 'drop')
+        : analysis.sections.drop;
+      const dropStart = dropSec ? dropSec.start : 'N/A';
+      this.log(`[AI Analysis] '${track.title}' · BPM=${analysis.bpm} · drop@${dropStart}s · ${analysis.chunks.length} chunks`, "ai");
       
       if (this.currentTrack && this.currentTrack.id === track.id) {
         this.updatePlaybackRate();
@@ -1646,16 +1898,22 @@ class AIDJEngine {
   }
 
   analyzeAudioBuffer(buffer) {
-    const sampleRate = buffer.sampleRate;
-    const channelData = buffer.getChannelData(0); // Left channel analysis
+    const sampleRate  = buffer.sampleRate;
+    const channelData = buffer.getChannelData(0); // Left channel
     
-    // 1. Beat detection (BPM)
-    const bpm = this.detectBPM(channelData, sampleRate);
+    // 1. Beat detection (BPM & Downbeat offset)
+    const { bpm, firstPeak } = this.detectBPM(channelData, sampleRate);
     
     // 2. Structural energy segmentation (Intro, Verse, Drop, Cooldown)
     const sections = this.detectSections(channelData, sampleRate);
     
-    return { bpm, sections };
+    // 3. Chunk embeddings — 7-dim feature vectors per tempo-adaptive window (Stage 1)
+    const t0 = performance.now();
+    const chunks = this.embedChunks(channelData, sampleRate, bpm, firstPeak);
+    const dt = (performance.now() - t0).toFixed(0);
+    this.log(`[EMBED] Computed ${chunks.length} dynamic chunks (8-beat grid, 50% overlap) in ${dt}ms`, "ai");
+    
+    return { bpm, sections, chunks };
   }
 
   detectBPM(channelData, sampleRate) {
@@ -1671,7 +1929,7 @@ class AIDJEngine {
       }
     }
     
-    if (peaks.length < 2) return 120;
+    if (peaks.length < 2) return { bpm: 120, firstPeak: 0 };
     
     const intervals = [];
     for (let i = 1; i < peaks.length; i++) {
@@ -1694,7 +1952,7 @@ class AIDJEngine {
       }
     }
     
-    return modeBpm;
+    return { bpm: modeBpm, firstPeak: peaks[0] || 0.0 };
   }
 
   detectSections(channelData, sampleRate) {
@@ -1790,6 +2048,337 @@ class AIDJEngine {
     });
     
     return dynamicSections;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // STAGE 1 — CHUNK EMBEDDING SYSTEM
+  // 7-dim audio feature vectors per 4-second window, computed in-browser
+  // using a full radix-2 FFT. All dims min-max normalized per track.
+  // ═══════════════════════════════════════════════════════════════════
+
+  embedChunks(channelData, sampleRate, trackBpm = 100, firstPeak = 0.0) {
+    // Dynamic chunking: 8 beats worth of musical duration (2 bars in 4/4 time)
+    // Clamped between 2.5s and 6.0s to maintain stability in AI context
+    const beatsPerChunk = 8;
+    let winSec = (60 / trackBpm) * beatsPerChunk;
+    winSec = Math.max(2.5, Math.min(6.0, winSec));
+    
+    const WIN_SAMPLES = Math.round(winSec * sampleRate);
+    const FFT_SIZE    = 2048; // must be power-of-2
+    const rawChunks   = [];
+
+    // Phase Snapping: align chunk starts exactly to the downbeat peak phase offset
+    const startOffset = Math.max(0, Math.round(firstPeak * sampleRate));
+    
+    // 50% Overlap Stride to double temporal resolution and avoid spectral boundary dropouts
+    const stride = Math.round(WIN_SAMPLES / 2);
+
+    for (let offset = startOffset; offset + WIN_SAMPLES <= channelData.length; offset += stride) {
+      const slice = channelData.subarray(offset, offset + WIN_SAMPLES);
+      rawChunks.push({
+        startTime: offset / sampleRate,
+        endTime:   (offset + WIN_SAMPLES) / sampleRate,
+        raw:       this.computeChunkFeatures(slice, sampleRate, FFT_SIZE)
+      });
+    }
+    if (rawChunks.length === 0) return [];
+
+    // Min-max normalize each of 7 dimensions across all chunks of this track
+    const DIMS = 7;
+    const mins = new Float32Array(DIMS).fill(Infinity);
+    const maxs = new Float32Array(DIMS).fill(-Infinity);
+    for (const c of rawChunks) {
+      for (let d = 0; d < DIMS; d++) {
+        if (c.raw[d] < mins[d]) mins[d] = c.raw[d];
+        if (c.raw[d] > maxs[d]) maxs[d] = c.raw[d];
+      }
+    }
+    return rawChunks.map(c => {
+      const vector = new Float32Array(DIMS);
+      for (let d = 0; d < DIMS; d++) {
+        const range = maxs[d] - mins[d];
+        vector[d] = range > 1e-9 ? (c.raw[d] - mins[d]) / range : 0.5;
+      }
+      return { startTime: c.startTime, endTime: c.endTime, vector };
+    });
+  }
+
+  computeChunkFeatures(slice, sampleRate, fftSize = 2048) {
+    const STRIDE = 8; // time-domain downsample stride
+
+    // ── Feature 0: RMS energy ──────────────────────────────────────────
+    let sumSq = 0;
+    for (let i = 0; i < slice.length; i += STRIDE) sumSq += slice[i] * slice[i];
+    const rms = Math.sqrt(sumSq / Math.ceil(slice.length / STRIDE));
+
+    // ── FFT: build Hann-windowed input from center of slice ────────────
+    const real = new Float32Array(fftSize);
+    const imag = new Float32Array(fftSize);
+    const fftStart = Math.max(0, Math.floor(slice.length / 2) - (fftSize >> 1));
+    for (let i = 0; i < fftSize; i++) {
+      const src  = fftStart + i;
+      const samp = src < slice.length ? slice[src] : 0;
+      const hann = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / (fftSize - 1)));
+      real[i]    = samp * hann;
+    }
+    this._fft(real, imag, fftSize);
+
+    const halfSize   = fftSize >> 1;
+    const freqPerBin = sampleRate / fftSize;
+    const mag        = new Float32Array(halfSize);
+    for (let i = 0; i < halfSize; i++)
+      mag[i] = Math.sqrt(real[i] * real[i] + imag[i] * imag[i]);
+
+    // ── Feature 1: Spectral Centroid (Hz) ─────────────────────────────
+    let totalMag = 0, wFreq = 0;
+    for (let i = 1; i < halfSize; i++) { totalMag += mag[i]; wFreq += i * freqPerBin * mag[i]; }
+    const centroid = totalMag > 0 ? wFreq / totalMag : 0;
+
+    // ── Feature 2: Zero-Crossing Rate ─────────────────────────────────
+    let zcr = 0;
+    for (let i = STRIDE; i < slice.length; i += STRIDE)
+      if ((slice[i] >= 0) !== (slice[i - STRIDE] >= 0)) zcr++;
+    zcr /= Math.ceil(slice.length / STRIDE);
+
+    // ── Features 3-5: Band energies (Low / Mid / High) ─────────────────
+    const lowCut = Math.round(250  / freqPerBin);
+    const midCut = Math.round(2000 / freqPerBin);
+    let lowP = 0, midP = 0, hiP = 0;
+    for (let i = 1; i < halfSize; i++) {
+      const p = mag[i] * mag[i];
+      if      (i <= lowCut) lowP += p;
+      else if (i <= midCut) midP += p;
+      else                  hiP  += p;
+    }
+    const lowEnergy  = Math.sqrt(lowP / Math.max(1, lowCut));
+    const midEnergy  = Math.sqrt(midP / Math.max(1, midCut - lowCut));
+    const highEnergy = Math.sqrt(hiP  / Math.max(1, halfSize - midCut));
+
+    // ── Feature 6: Temporal Flux (onset density) ───────────────────────
+    const SUB = 8;
+    const subSz = Math.floor(slice.length / SUB);
+    const subRms = [];
+    for (let s = 0; s < SUB; s++) {
+      let ss = 0;
+      for (let i = s * subSz; i < (s + 1) * subSz; i += STRIDE) ss += slice[i] * slice[i];
+      subRms.push(Math.sqrt(ss / Math.ceil(subSz / STRIDE)));
+    }
+    let flux = 0;
+    for (let i = 1; i < subRms.length; i++) flux += Math.abs(subRms[i] - subRms[i - 1]);
+    flux /= (SUB - 1);
+
+    return [rms, centroid, zcr, lowEnergy, midEnergy, highEnergy, flux];
+  }
+
+  // In-place radix-2 Cooley-Tukey FFT (n must be a power of 2)
+  _fft(real, imag, n) {
+    let j = 0;
+    for (let i = 1; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        let t = real[i]; real[i] = real[j]; real[j] = t;
+            t = imag[i]; imag[i] = imag[j]; imag[j] = t;
+      }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = -2.0 * Math.PI / len;
+      const wRe = Math.cos(ang), wIm = Math.sin(ang);
+      for (let i = 0; i < n; i += len) {
+        let uRe = 1.0, uIm = 0.0;
+        const half = len >> 1;
+        for (let k = 0; k < half; k++) {
+          const eRe = real[i + k], eIm = imag[i + k];
+          const oRe = real[i+k+half]*uRe - imag[i+k+half]*uIm;
+          const oIm = real[i+k+half]*uIm + imag[i+k+half]*uRe;
+          real[i+k]      = eRe + oRe;  imag[i+k]      = eIm + oIm;
+          real[i+k+half] = eRe - oRe;  imag[i+k+half] = eIm - oIm;
+          const nu = uRe*wRe - uIm*wIm;  uIm = uRe*wIm + uIm*wRe;  uRe = nu;
+        }
+      }
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // STAGE 2 — GEMINI AI BRAIN
+  // Sends top-5 cosine candidates + workout context to Gemini.
+  // Returns { jumpTime, transitionStyle, reason, confidence } or null.
+  // ═══════════════════════════════════════════════════════════════════
+
+  async askGeminiForBestChunk(targetTrack, currentTime) {
+    if (!this.geminiApiKey) return null;
+    if (!this.currentTrack || !this.currentTrack.chunks || !targetTrack.chunks) return null;
+
+    // Find current chunk vector
+    const srcChunks = this.currentTrack.chunks;
+    const curChunk  = srcChunks.find(c => currentTime >= c.startTime && currentTime < c.endTime)
+                      || srcChunks[srcChunks.length - 1];
+    if (!curChunk) return null;
+
+    // Pre-filter: compute cosine similarity for unplayed target chunks, take top 5
+    const scored = targetTrack.chunks
+      .map((c, idx) => ({ c, idx }))
+      .filter(item => !this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === item.c.startTime))
+      .map(item => ({
+        idx: item.idx,
+        chunk: item.c,
+        score: this.cosineSimilarity(curChunk.vector, item.c.vector)
+      })).sort((a, b) => b.score - a.score).slice(0, 5);
+
+    const zone      = this.heartRate >= 145 ? 'PEAK' : (this.heartRate >= 110 ? 'CARDIO' : 'WARMUP');
+    const curSec    = this.getSectionTypeAtTime(this.currentTrack, currentTime);
+    const dimLabels = ['rms','centroid','zcr','lowBand','midBand','highBand','flux'];
+
+    const candidateJSON = scored.map((s, i) => ({
+      index:     i,
+      startTime: +s.chunk.startTime.toFixed(1),
+      section:   this.getSectionTypeAtTime(targetTrack, s.chunk.startTime),
+      cosineSim: +s.score.toFixed(3),
+      vector:    Array.from(s.chunk.vector).map(v => +v.toFixed(3))
+    }));
+
+    const prompt = `You are an AI DJ engine making a live crossfade decision for a runner.
+
+CURRENT STATE:
+- Heart rate: ${this.heartRate} BPM  |  Zone: ${zone}
+- Now playing: "${this.currentTrack.title}" at t=${currentTime.toFixed(1)}s  (section: ${curSec})
+- Current chunk embedding [${dimLabels.join(', ')}]:
+  ${Array.from(curChunk.vector).map(v => v.toFixed(3)).join(', ')}
+
+TARGET TRACK: "${targetTrack.title}" (${targetTrack.bpm} BPM)
+TOP-5 CANDIDATE CHUNKS (pre-filtered by cosine similarity):
+${JSON.stringify(candidateJSON, null, 2)}
+
+Pick the single best chunk to crossfade into, considering:
+• Sonic continuity (embedding similarity)
+• Runner's heart rate zone and energy arc
+• Musical momentum and section energy
+• Which transition style fits the sonic character
+
+Available transition styles: filter_sweep, tempo_slam, echo_out, bass_cut, tape_stop, pitch_riser, dramatic_swell
+ 
+Reply ONLY with valid JSON — no markdown, no prose:
+{"chunkIndex":<0-4>,"confidence":<0.0-1.0>,"transitionStyle":"<style>","reason":"<one concise sentence>"}`.trim();
+
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${this.geminiApiKey}`,
+        {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body:    JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.3, maxOutputTokens: 120 }
+          }),
+          signal: AbortSignal.timeout(5000) // 5s hard timeout
+        }
+      );
+      if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+      const json    = await res.json();
+      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!rawText) throw new Error('Empty Gemini response');
+
+      // Strip any accidental markdown fences
+      const clean   = rawText.replace(/^```[\w]*\n?/,'').replace(/\n?```$/,'');
+      const parsed  = JSON.parse(clean);
+
+      const pickedEntry = scored[parsed.chunkIndex];
+      if (!pickedEntry) throw new Error(`Invalid chunkIndex ${parsed.chunkIndex}`);
+
+      const validStyles = ['filter_sweep','tempo_slam','echo_out','bass_cut','tape_stop','pitch_riser','dramatic_swell'];
+      const finalStyle  = validStyles.includes(parsed.transitionStyle)
+        ? parsed.transitionStyle : null;
+
+      return {
+        jumpTime:        pickedEntry.chunk.startTime,
+        transitionStyle: finalStyle,
+        reason:          parsed.reason || '',
+        confidence:      parsed.confidence || 0
+      };
+    } catch (err) {
+      this.log(`[GEMINI] API call failed (${err.message}) — falling back to cosine similarity`, "warn");
+      return null;
+    }
+  }
+
+  findBestChunkByCosine(targetTrack, currentTime) {
+    if (!this.currentTrack?.chunks?.length || !targetTrack?.chunks?.length) return null;
+    const srcChunks = this.currentTrack.chunks;
+    const curChunk  = srcChunks.find(c => currentTime >= c.startTime && currentTime < c.endTime)
+                      || srcChunks[srcChunks.length - 1];
+    if (!curChunk) return null;
+
+    const targetEnergy = this.getTargetEnergy(this.heartRate);
+    let best = null, bestScore = -Infinity;
+    for (const c of targetTrack.chunks) {
+      // Prevent playing the same chunk recently
+      const isPlayed = this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === c.startTime);
+      if (isPlayed) continue;
+      
+      const sim   = this.cosineSimilarity(curChunk.vector, c.vector);
+      const bias  = 0.08 * (1.0 - Math.abs(c.vector[0] - targetEnergy)); // RMS dim
+      const score = sim + bias;
+      if (score > bestScore) { bestScore = score; best = { startTime: c.startTime, similarity: sim }; }
+    }
+    return best;
+  }
+
+  cosineSimilarity(a, b) {
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) { dot += a[i]*b[i]; na += a[i]*a[i]; nb += b[i]*b[i]; }
+    const denom = Math.sqrt(na) * Math.sqrt(nb);
+    return denom < 1e-9 ? 0 : dot / denom;
+  }
+
+  getSectionTypeAtTime(track, time) {
+    const sections = this.getNormalizedSections(track);
+    const match    = sections.find(s => time >= s.start && time < s.end);
+    return match ? match.type : 'intro';
+  }
+
+  forceTransitionWithStyle(style) {
+    if (this.isTransitioning) {
+      this.log("Transition already in progress. Ignoring force transition request.", "warn");
+      return;
+    }
+    this.log(`Manual transition request: Forcing '${style.toUpperCase()}' transition...`, "info");
+    
+    let targetZone = 'warmup';
+    if (this.heartRate >= 145) {
+      targetZone = 'peak';
+    } else if (this.heartRate >= 110) {
+      targetZone = 'cardio';
+    }
+    
+    const tracksPool = window.TRACKS || [];
+    if (tracksPool.length === 0) return;
+    
+    const currentId = this.currentTrack ? this.currentTrack.id : null;
+    const prevId = this.previousTrackId;
+    let available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId && !this.playedHistory.includes(t.id));
+    if (available.length === 0) {
+      available = tracksPool.filter(t => t.id !== currentId);
+    }
+    if (available.length === 0) available = tracksPool;
+    
+    const targetBpm = this.heartRate;
+    const targetEnergy = targetBpm >= 145 ? 0.95 : (targetBpm >= 110 ? 0.75 : 0.45);
+    const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
+    
+    const getMatchScore = (t) => {
+      const normalizedSecs = this.getNormalizedSections(t);
+      const matchedSec = normalizedSecs.find(s => s.type === playSection);
+      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
+      const bpmDiff = Math.abs(t.bpm - targetBpm);
+      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
+      return (bpmDiff * 0.6) + (energyDiff * 100 * 0.4);
+    };
+    
+    available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
+    const nextTrack = available[0] || tracksPool[0];
+    
+    this.autoSwitchToTrack(nextTrack, targetZone, true, style);
   }
 }
 

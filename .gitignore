@@ -1,11 +1,10 @@
-/8 Mile - Eminem.m4a
-/Business (Album Version) - Eminem.m4a
-/Eminem feat. Jessie Reyez - Good Guy (music7s.live).mp3
-/Eminem_Venom_Music_From_The_Motion.mp3
-/Lose Yourself - Eminem.m4a
-/Lucky You (feat. Джойнер Лукас) - Eminem.m4a
-/Rap God - Eminem.m4a
-/Stan (feat. Dido) - Eminem.m4a
-/The Way I Am - Eminem.m4a
-/Till I Collapse (feat. Nate Dogg) - Eminem.m4a
-/White America (Album Version) - Eminem.m4a
+# Stage audio files
+*.mp3
+*.m4a
+*.wav
+*.ogg
+*.aac
+
+# Staged folders (glob wildcards used to escape brackets/parentheses)
+*Kamikaze*
+*Murdered*

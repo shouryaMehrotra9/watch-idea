@@ -177,7 +177,81 @@ document.addEventListener('DOMContentLoaded', () => {
   // Audio Upload
   trackUploadInput.addEventListener('change', handleTrackUpload);
 
-  // --- WORKOUT METRICS SIMULATOR ---
+  // --- GEMINI AI BRAIN KEY PANEL ---
+  const geminiKeyInput   = document.getElementById('geminiKeyInput');
+  const geminiSaveBtn    = document.getElementById('geminiSaveBtn');
+  const geminiStatusBadge = document.getElementById('geminiStatusBadge');
+
+  function setGeminiStatus(connected) {
+    if (connected) {
+      geminiStatusBadge.textContent = '● Gemini Connected';
+      geminiStatusBadge.className   = 'gemini-status-badge online';
+      geminiSaveBtn.textContent     = 'Disconnect';
+    } else {
+      geminiStatusBadge.textContent = '○ Offline Mode';
+      geminiStatusBadge.className   = 'gemini-status-badge offline';
+      geminiSaveBtn.textContent     = 'Connect';
+    }
+  }
+
+  // Restore saved key on page load
+  const savedKey = localStorage.getItem('ai_dj_gemini_key');
+  if (savedKey) {
+    if (savedKey.includes("Invalid key") || savedKey.includes("Must start with")) {
+      localStorage.removeItem('ai_dj_gemini_key');
+      logToConsole('[GEMINI] Cleared corrupted key from localStorage. Please enter a valid API key.', 'warn');
+    } else {
+      geminiKeyInput.value  = savedKey;
+      djEngine.geminiApiKey = savedKey;
+      setGeminiStatus(true);
+      logToConsole('[GEMINI] API key restored from localStorage. AI Brain active.', 'ai');
+    }
+  }
+
+  geminiSaveBtn.addEventListener('click', () => {
+    const existingKey = localStorage.getItem('ai_dj_gemini_key');
+    if (existingKey) {
+      // Already connected — disconnect
+      localStorage.removeItem('ai_dj_gemini_key');
+      djEngine.geminiApiKey = null;
+      geminiKeyInput.value  = '';
+      setGeminiStatus(false);
+      logToConsole('[GEMINI] API key removed. Falling back to cosine similarity matching.', 'warn');
+    } else {
+      // Save new key
+      const key = geminiKeyInput.value.trim();
+      if (!key || key.length < 10) {
+        logToConsole('[GEMINI] Invalid key length. Key must be at least 10 characters long.', 'warn');
+        geminiKeyInput.style.borderColor = '#ff4d6d';
+        setTimeout(() => geminiKeyInput.style.borderColor = '', 1500);
+        return;
+      }
+      localStorage.setItem('ai_dj_gemini_key', key);
+      djEngine.geminiApiKey = key;
+      setGeminiStatus(true);
+      logToConsole('[GEMINI] API key saved. AI Brain will now decide transitions via Gemini 2.0 Flash.', 'ai');
+    }
+  });
+
+  // Allow pressing Enter in the key input to save
+  geminiKeyInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') geminiSaveBtn.click();
+  });
+
+  // --- MANUAL TRANSITION STYLE OVERRIDES ---
+  const transitionButtons = document.querySelectorAll('.btn-transition');
+  transitionButtons.forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!isWorkoutRunning) {
+        logToConsole("Start a workout run first to trigger AI DJ transitions!", "warn");
+        return;
+      }
+      const style = btn.getAttribute('data-style');
+      djEngine.forceTransitionWithStyle(style);
+    });
+  });
+
+
   
   function startWorkout() {
     Pipeline.emit(EVENTS.UI_START_WORKOUT);
@@ -365,6 +439,7 @@ document.addEventListener('DOMContentLoaded', () => {
           bpm: analysis.bpm,
           url: URL.createObjectURL(file),
           sections: analysis.sections,
+          chunks: analysis.chunks,
           energy: 0.7,
           description: "Local file dynamically analyzed by AI engine.",
           isAnalyzed: true
@@ -374,7 +449,11 @@ document.addEventListener('DOMContentLoaded', () => {
         activeTrackIndex = TRACKS.length - 1;
         renderTrackLibrary();
         
-        logToConsole(`[ML Model] Dynamic analysis complete! Detected BPM: ${analysis.bpm}. Peak Drop starts at ${analysis.sections.drop.start}s.`, "ai");
+        const dropSec = Array.isArray(analysis.sections)
+          ? analysis.sections.find(s => s.type === 'drop')
+          : analysis.sections.drop;
+        const dropStart = dropSec ? dropSec.start : 'N/A';
+        logToConsole(`[ML Model] Dynamic analysis complete! Detected BPM: ${analysis.bpm}. Peak Drop starts at ${dropStart}s.`, "ai");
         
         mlScannerProgressBar.style.width = '100%';
         setTimeout(() => {
@@ -536,7 +615,7 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('mouseup', () => {
     isDraggingTimeline = false;
   });
-  
+
   djTimeline.addEventListener('touchstart', (e) => {
     if (!isWorkoutRunning) return;
     isDraggingTimeline = true;
@@ -550,7 +629,6 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('touchend', () => {
     isDraggingTimeline = false;
   });
-});
 
   // --- AUDIO EQUALIZER CANVAS VISUALIZER ---
   
@@ -570,73 +648,53 @@ document.addEventListener('DOMContentLoaded', () => {
     function draw() {
       animationFrameId = requestAnimationFrame(draw);
       
-      const width = canvasEqualizer.width;
-      const height = canvasEqualizer.height;
-      
-      ctxEq.fillStyle = '#020306';
-      ctxEq.fillRect(0, 0, width, height);
+      // Clear canvas
+      ctxEq.clearRect(0, 0, canvasEqualizer.width, canvasEqualizer.height);
       
       if (!djEngine.isPlaying) {
-        // Draw flat line or slow idle wave when paused
-        ctxEq.lineWidth = 2;
-        ctxEq.strokeStyle = 'rgba(0, 242, 254, 0.2)';
+        // Draw flat line if not playing
         ctxEq.beginPath();
-        ctxEq.moveTo(0, height / 2);
-        ctxEq.lineTo(width, height / 2);
+        ctxEq.moveTo(0, canvasEqualizer.height / 2);
+        ctxEq.lineTo(canvasEqualizer.width, canvasEqualizer.height / 2);
+        ctxEq.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+        ctxEq.lineWidth = 2;
         ctxEq.stroke();
         return;
       }
       
       if (djEngine.isSynthFallbackActive) {
-        // Draw generative pattern synced to beat step (since no real MP3 frequencies)
-        ctxEq.lineWidth = 3;
+        // Draw generative synth pulses
         ctxEq.strokeStyle = djEngine.currentSection === 'drop' ? 'var(--accent-pink)' : 'var(--accent-cyan)';
-        
+        ctxEq.lineWidth = 3;
         ctxEq.beginPath();
-        const sliceWidth = width / 60;
-        let x = 0;
         
-        // Create a fake jumping wave pattern based on current step
+        const centerH = canvasEqualizer.height / 2;
         const beatMod = (djEngine.synthStep % 4) === 0 ? 1 : 0.3;
         
-        for (let i = 0; i < 60; i++) {
-          const angle = (i / 60) * Math.PI * 8;
-          const amplitude = (height / 3) * Math.sin(angle + Date.now() / 80) * beatMod * (Math.random() * 0.4 + 0.6);
-          const y = height / 2 + amplitude;
-          
-          if (i === 0) {
-            ctxEq.moveTo(x, y);
-          } else {
-            ctxEq.lineTo(x, y);
-          }
-          
-          x += sliceWidth;
+        for (let i = 0; i < canvasEqualizer.width; i += 8) {
+          const y = centerH + Math.sin(i * 0.05 + Date.now() * 0.01) * 35 * beatMod;
+          if (i === 0) ctxEq.moveTo(i, y);
+          else ctxEq.lineTo(i, y);
         }
         ctxEq.stroke();
-        
       } else {
-        // Draw real frequency bars from analyser
+        // Draw standard music spectrum from Web Audio Analyser
         djEngine.analyserNode.getByteFrequencyData(dataArray);
         
-        const barWidth = (width / bufferLength) * 2.5;
+        const barWidth = (canvasEqualizer.width / bufferLength) * 2.5;
         let barHeight;
         let x = 0;
         
         for (let i = 0; i < bufferLength; i++) {
-          barHeight = dataArray[i];
+          barHeight = dataArray[i] * 0.6;
           
-          // Color changes dynamically based on active section
-          let color = '138, 43, 226'; // Violet standard
-          if (djEngine.currentSection === 'drop') {
-            color = '255, 46, 99'; // Pink drop
-          } else if (djEngine.currentSection === 'cooldown') {
-            color = '0, 255, 135'; // Green cooldown
-          } else if (djEngine.currentSection === 'intro') {
-            color = '0, 242, 254'; // Cyan intro
-          }
+          let color = '0, 242, 254'; // cyan
+          if (djEngine.currentSection === 'drop') color = '255, 46, 99';
+          else if (djEngine.currentSection === 'cooldown') color = '0, 255, 135';
+          else if (djEngine.currentSection === 'intro') color = '0, 242, 254';
           
-          ctxEq.fillStyle = `rgba(${color}, ${barHeight / 255})`;
-          ctxEq.fillRect(x, height - barHeight / 2, barWidth - 1, barHeight / 2);
+          ctxEq.fillStyle = `rgba(${color}, ${0.15 + (barHeight / 180)})`;
+          ctxEq.fillRect(x, canvasEqualizer.height - barHeight, barWidth - 2, barHeight);
           
           x += barWidth;
         }
@@ -645,52 +703,4 @@ document.addEventListener('DOMContentLoaded', () => {
     
     draw();
   }
-
-  // --- TIMELINE INTERACTIVE DRAGGING / SCRUBBING ---
-  const djTimeline = document.querySelector('.dj-timeline');
-  
-  function handleTimelineScrub(e) {
-    const rect = djTimeline.getBoundingClientRect();
-    const offsetX = e.clientX - rect.left;
-    const percent = Math.max(0, Math.min(1, offsetX / rect.width));
-    
-    // Update visual indicator immediately for smooth slider feedback
-    timelineProgress.style.width = `${percent * 100}%`;
-    
-    // Request audio seek from the engine
-    djEngine.seek(percent);
-  }
-  
-  djTimeline.addEventListener('mousedown', (e) => {
-    if (!isWorkoutRunning) return;
-    isDraggingTimeline = true;
-    handleTimelineScrub(e);
-  });
-  
-  window.addEventListener('mousemove', (e) => {
-    if (isDraggingTimeline) {
-      handleTimelineScrub(e);
-    }
-  });
-  
-  window.addEventListener('mouseup', () => {
-    isDraggingTimeline = false;
-  });
-  
-  // Mobile touch support
-  djTimeline.addEventListener('touchstart', (e) => {
-    if (!isWorkoutRunning) return;
-    isDraggingTimeline = true;
-    handleTimelineScrub(e.touches[0]);
-  }, { passive: true });
-  
-  window.addEventListener('touchmove', (e) => {
-    if (isDraggingTimeline) {
-      handleTimelineScrub(e.touches[0]);
-    }
-  }, { passive: true });
-  
-  window.addEventListener('touchend', () => {
-    isDraggingTimeline = false;
-  });
 });

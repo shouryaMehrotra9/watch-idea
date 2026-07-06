@@ -157,7 +157,7 @@
         </div>
 
         <!-- Section C: Music Library & Uploader -->
-        <div class="control-group">
+        <div class="control-group" style="display: none !important;">
           <div class="control-label">
             <span>AI DJ Music Library</span>
           </div>
@@ -174,6 +174,23 @@
           </div>
         </div>
 
+        <!-- Section F: Manual Transition Control Console -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>Force AI DJ Transition Styles</span>
+            <span style="font-size: 0.7rem; color: var(--accent-pink); font-weight: 700;">Manual Mix Trigger</span>
+          </div>
+          <div class="transition-buttons-grid">
+            <button class="btn-transition" data-style="filter_sweep">🎛️ Filter Sweep</button>
+            <button class="btn-transition" data-style="tempo_slam">⚡ Tempo Slam</button>
+            <button class="btn-transition" data-style="echo_out">🔊 Echo Out</button>
+            <button class="btn-transition" data-style="bass_cut">✂️ Bass Cut</button>
+            <button class="btn-transition" data-style="tape_stop">🛑 Tape Stop</button>
+            <button class="btn-transition" data-style="pitch_riser">📈 Pitch Riser</button>
+            <button class="btn-transition" data-style="dramatic_swell">🌊 Dramatic Swell</button>
+          </div>
+        </div>
+
         <!-- Section D: Live AI Console Logs -->
         <div class="console-card">
           <div class="control-label">
@@ -184,9 +201,33 @@
             <!-- Log messages print here -->
           </div>
         </div>
+
+        <!-- Section E: Gemini AI Brain Settings -->
+        <div class="control-group" id="geminiSettingsPanel">
+          <div class="control-label">
+            <span>Gemini AI Brain</span>
+            <span id="geminiStatusBadge" class="gemini-status-badge offline">○ Offline Mode</span>
+          </div>
+          <div class="gemini-key-row">
+            <input
+              type="password"
+              id="geminiKeyInput"
+              class="gemini-key-input"
+              placeholder="Paste Gemini API key (AIza…)"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button class="gemini-save-btn" id="geminiSaveBtn">Connect</button>
+          </div>
+          <p class="gemini-key-hint">
+            Key is stored only in your browser's localStorage. Never sent anywhere except the Gemini API during transitions.
+            Get a free key at <span style="color:var(--accent-cyan)">aistudio.google.com</span>.
+          </p>
+        </div>
       </div>
     </div>
   </main>
+
 
   <!-- ML Waveform Scanner Overlay -->
   <div class="ml-scanner-overlay" id="mlScannerOverlay">
@@ -202,7 +243,7 @@
 
   <footer>
     <p>HeartBeat DJ Simulator &copy; 2026. Made with Google Gemini. 
-      Learn more details by reviewing the <a href="file:///C:/Users/SHOURYA/.gemini/antigravity/brain/6750f118-03c7-4d06-8717-520e823b4a80/implementation_plan.md" target="_blank">Implementation Plan</a>.
+      Learn more details by reviewing the <a href="file:///C:/Users/SHOURYA/.gemini/antigravity/brain/38db221f-2afc-4059-89c0-6ecf8dff61b6/implementation_plan.md" target="_blank">Implementation Plan</a>.
     </p>
   </footer>
 
