@@ -2853,8 +2853,9 @@ class Jungle {
   }
   
   setDelay(delayTime) {
-    this.modGain1.gain.setTargetAtTime(0.5 * delayTime, 0, 0.010);
-    this.modGain2.gain.setTargetAtTime(0.5 * delayTime, 0, 0.010);
+    const now = this.context.currentTime;
+    this.modGain1.gain.setTargetAtTime(0.5 * delayTime, now, 0.010);
+    this.modGain2.gain.setTargetAtTime(0.5 * delayTime, now, 0.010);
   }
   
   setPitchOffset(mult) {
