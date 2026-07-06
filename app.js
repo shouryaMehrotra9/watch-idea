@@ -82,7 +82,19 @@ document.addEventListener('DOMContentLoaded', () => {
     line.innerHTML = `<span class="time">${timeStr}</span><span class="tag-${type}">[${type.toUpperCase()}]</span> ${message}`;
     consoleTerminal.appendChild(line);
     consoleTerminal.scrollTop = consoleTerminal.scrollHeight;
+
+    // Send log to server log endpoint
+    fetch('/api/log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: `[${type.toUpperCase()}] ${message}`
+    }).catch(() => {});
   }
+
+  // Global uncaught exception listener to forward JavaScript errors
+  window.addEventListener('error', (e) => {
+    logToConsole(`UNCAUGHT EXCEPTION: ${e.message} at ${e.filename}:${e.lineno}:${e.colno}`, 'warn');
+  });
   
   // --- PIPELINE SUBSCRIPTIONS ---
   Pipeline.on(EVENTS.ENGINE_LOG, (data) => {

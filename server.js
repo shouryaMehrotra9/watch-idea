@@ -120,6 +120,21 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 4b. API Endpoint: Client Log forwarder
+  if (req.method === 'POST' && req.url === '/api/log') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      console.log(`[CLIENT-SIDE LOG] ${body}`);
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Access-Control-Allow-Origin': '*'
+      });
+      res.end('ok');
+    });
+    return;
+  }
+
   // 5. Static File Server
   let filePath = path.join(__dirname, req.url === '/' ? 'index.html' : req.url);
   
