@@ -1,4 +1,4 @@
-# HeartBeat DJ: Ultimate Pipeline Refactor Plan
+d# HeartBeat DJ: Ultimate Pipeline Refactor Plan
 
 This document provides the complete code needed to refactor the HeartBeat DJ application into a robust, event-driven pipeline. This is the foundational step to enable future features like real hardware integration, Spotify support, and a dedicated machine learning backend.
 

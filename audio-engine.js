@@ -31,11 +31,23 @@ class AIDJEngine {
     // Web Audio Nodes
     this.sourceA = null;
     this.sourceB = null;
+    this.pitchShifterA = null;
+    this.pitchShifterB = null;
     this.filterA = null;
     this.filterB = null;
     this.gainA = null;
     this.gainB = null;
     this.analyserNode = null;
+    
+    // IndexedDB Caching Database
+    this.db = new DJDatabase();
+    
+    // Biometric & Prediction State
+    this.hrHistory = [];
+    this.zoneChangeStartTime = null;
+    this.potentialZone = null;
+    this.predictedCandidates = [];
+    this.lastPredictedZone = null;
     
     // Engine State
     this.isPlaying = false;
@@ -66,10 +78,16 @@ class AIDJEngine {
     this.playedHistory = [];
     this.playedChunksHistory = [];
     
-    // Gemini AI Brain
-    this.geminiApiKey = localStorage.getItem('ai_dj_gemini_key') || null;
+    // Gemini AI Brain proxy flag
+    this.geminiApiKey = null;
+    fetch('/api/key-status')
+      .then(res => res.json())
+      .then(data => {
+        if (data.hasKey) this.geminiApiKey = 'PROXY_CONNECTED';
+      })
+      .catch(() => {});
     
-    // Chunk embedding in-memory cache (mirrors localStorage, avoids re-parse on hot path)
+    // Chunk embedding in-memory cache (mirrors IndexedDB, avoids re-parse on hot path)
     this.chunkEmbeddingCache = {};
     
     // Centralized Event listeners for both decks
@@ -126,9 +144,20 @@ class AIDJEngine {
     try {
       this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       
+      // Disable browser native pitch preservation so our custom DSP pitch shifters can control it
+      this.deckA.preservesPitch = false;
+      this.deckB.preservesPitch = false;
+      this.deckA.webkitPreservesPitch = false;
+      this.deckB.webkitPreservesPitch = false;
+      this.deckA.mozPreservesPitch = false;
+      this.deckB.mozPreservesPitch = false;
+
       // Create graph nodes
       this.sourceA = this.audioCtx.createMediaElementSource(this.deckA);
       this.sourceB = this.audioCtx.createMediaElementSource(this.deckB);
+      
+      this.pitchShifterA = new Jungle(this.audioCtx);
+      this.pitchShifterB = new Jungle(this.audioCtx);
       
       this.filterA = this.audioCtx.createBiquadFilter();
       this.filterB = this.audioCtx.createBiquadFilter();
@@ -148,12 +177,14 @@ class AIDJEngine {
       this.gainB.gain.setValueAtTime(0.0, this.audioCtx.currentTime);
       this.analyserNode.fftSize = 256;
       
-      // Connections: Deck -> Filter -> Gain -> Analyser -> Output
-      this.sourceA.connect(this.filterA);
+      // Connections: Deck -> PitchShifter -> Filter -> Gain -> Analyser -> Output
+      this.sourceA.connect(this.pitchShifterA.input);
+      this.pitchShifterA.output.connect(this.filterA);
       this.filterA.connect(this.gainA);
       this.gainA.connect(this.analyserNode);
       
-      this.sourceB.connect(this.filterB);
+      this.sourceB.connect(this.pitchShifterB.input);
+      this.pitchShifterB.output.connect(this.filterB);
       this.filterB.connect(this.gainB);
       this.gainB.connect(this.analyserNode);
       
@@ -374,24 +405,164 @@ class AIDJEngine {
     }
   }
 
+  getZoneForBpm(bpm) {
+    if (bpm >= 145) return 'peak';
+    if (bpm >= 110) return 'cardio';
+    return 'warmup';
+  }
+
+  getHysteresisZone(bpm, currentZone) {
+    if (currentZone === 'warmup') {
+      if (bpm >= 115) return 'cardio'; // 110 + 5
+    } else if (currentZone === 'cardio') {
+      if (bpm >= 150) return 'peak';   // 145 + 5
+      if (bpm < 105) return 'warmup';  // 110 - 5
+    } else if (currentZone === 'peak') {
+      if (bpm < 140) return 'cardio';  // 145 - 5
+    }
+    return currentZone;
+  }
+
+  predictFutureHeartRate(secondsAhead) {
+    if (this.hrHistory.length < 2) return this.heartRate;
+    
+    const t0 = this.hrHistory[0].timestamp;
+    let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+    const N = this.hrHistory.length;
+    
+    for (const h of this.hrHistory) {
+      const x = (h.timestamp - t0) / 1000;
+      const y = h.bpm;
+      sumX += x;
+      sumY += y;
+      sumXY += x * y;
+      sumXX += x * x;
+    }
+    
+    const denominator = (N * sumXX - sumX * sumX);
+    if (Math.abs(denominator) < 1e-6) return this.heartRate;
+    
+    const m = (N * sumXY - sumX * sumY) / denominator; // slope (bpm/sec)
+    const c = (sumY - m * sumX) / N;
+    
+    const currentRelTime = (Date.now() - t0) / 1000;
+    const predictedBpm = m * (currentRelTime + secondsAhead) + c;
+    return Math.max(50, Math.min(220, predictedBpm));
+  }
+
+  preSelectCandidatesForZone(zone, bpm) {
+    const tracksPool = window.TRACKS || [];
+    if (tracksPool.length === 0) return;
+    
+    const currentId = this.currentTrack ? this.currentTrack.id : null;
+    const prevId = this.previousTrackId;
+    let available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId && !this.playedHistory.includes(t.id));
+    if (available.length === 0) {
+      available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId);
+    }
+    if (available.length === 0) available = tracksPool;
+    
+    const targetEnergy = zone === 'peak' ? 0.95 : (zone === 'cardio' ? 0.75 : 0.45);
+    const playSection = zone === 'peak' ? 'drop' : (zone === 'cardio' ? 'verse' : 'intro');
+    
+    const getMatchScoreForPrediction = (t) => {
+      const normalizedSecs = this.getNormalizedSections(t);
+      const matchedSec = normalizedSecs.find(s => s.type === playSection);
+      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
+      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, bpm, playSection);
+      const bpmDiff = Math.abs(effectiveBpm - bpm);
+      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
+      
+      const bpmScore = Math.min(100, (bpmDiff / 25) * 100);
+      const energyScore = energyDiff * 100;
+      
+      let keyScore = 0.5;
+      if (this.currentTrack && this.currentTrack.key && t.key) {
+        keyScore = this.getHarmonicCompatibility(this.currentTrack.key, t.key);
+      }
+      const harmonicScore = (1.0 - keyScore) * 100;
+      
+      return (bpmScore * 0.4 + energyScore * 0.6) * 0.8 + (harmonicScore * 0.2);
+    };
+    
+    available.sort((a, b) => getMatchScoreForPrediction(a) - getMatchScoreForPrediction(b));
+    
+    // Tag zone on candidates
+    available.forEach(t => t.zone = zone);
+    
+    this.predictedCandidates = available.slice(0, 3);
+    this.log(`Predictive DJ: Pre-selected 3 candidates for next zone '${zone.toUpperCase()}': ${this.predictedCandidates.map(t=>t.title).join(', ')}`, "ai");
+    
+    // Speculatively preload the top candidate on the inactive deck
+    if (this.predictedCandidates[0]) {
+      const inactiveDeck = this.getActiveDeck() === 'A' ? this.deckB : this.deckA;
+      if (!inactiveDeck.src.includes(this.predictedCandidates[0].url)) {
+        this.log(`Predictive DJ: Speculatively preloading '${this.predictedCandidates[0].title}' on inactive deck.`, "system");
+        inactiveDeck.src = this.predictedCandidates[0].url;
+        inactiveDeck.preload = "auto";
+        inactiveDeck.load();
+      }
+    }
+  }
+
   setHeartRate(bpm) {
     this.heartRate = bpm;
     this.updateDynamicSliceDurations();
     
-    // Determine the target zone for the new heart rate
-    let targetZone = 'warmup';
-    if (bpm >= 145) {
-      targetZone = 'peak';
-    } else if (bpm >= 110) {
-      targetZone = 'cardio';
+    const now = Date.now();
+    this.hrHistory.push({ bpm, timestamp: now });
+    // Keep last 10 seconds of history
+    this.hrHistory = this.hrHistory.filter(h => now - h.timestamp <= 10000);
+    
+    // Speculative pre-fetching based on 20-seconds ahead prediction
+    const predictedBpm = this.predictFutureHeartRate(20);
+    const predictedZone = this.getZoneForBpm(predictedBpm);
+    if (predictedZone !== this.currentZone && this.lastPredictedZone !== predictedZone) {
+      this.lastPredictedZone = predictedZone;
+      this.preSelectCandidatesForZone(predictedZone, predictedBpm);
     }
     
-    // Auto-swap ONLY triggers when heart rate actively CROSSES a zone boundary
+    // Determine potential target zone using hysteresis buffers
+    const targetZone = this.getHysteresisZone(bpm, this.currentZone);
+    
+    // Zone stabilization (dwell time of 3 seconds)
     if (this.isPlaying && targetZone !== this.currentZone && !this.isTransitioning) {
-      this.log(`Heart rate zone boundary crossed! Transitioning: '${this.currentZone.toUpperCase()}' -> '${targetZone.toUpperCase()}' (${bpm} BPM).`, "ai");
-      this.currentZone = targetZone; // Update zone immediately to prevent multiple triggers
-      this.autoSwitchToZone(targetZone, bpm);
-      return;
+      if (!this.zoneChangeStartTime || this.potentialZone !== targetZone) {
+        this.zoneChangeStartTime = now;
+        this.potentialZone = targetZone;
+        this.log(`Heart rate zone change detected: '${this.currentZone.toUpperCase()}' -> '${targetZone.toUpperCase()}' (${bpm} BPM). Stabilizing...`, "system");
+      } else {
+        const dwellTime = (now - this.zoneChangeStartTime) / 1000;
+        if (dwellTime >= 3.0) {
+          const nextZone = this.potentialZone;
+          this.log(`Heart rate zone boundary crossed and stabilized! Transitioning: '${this.currentZone.toUpperCase()}' -> '${nextZone.toUpperCase()}' (${bpm} BPM).`, "ai");
+          this.currentZone = nextZone;
+          this.zoneChangeStartTime = null;
+          this.potentialZone = null;
+          
+          // Check if we have a speculatively preloaded candidate matching the next zone
+          let preloadedTrack = null;
+          if (this.predictedCandidates && this.predictedCandidates.length > 0) {
+            const topCandidate = this.predictedCandidates[0];
+            const inactiveDeck = this.getActiveDeck() === 'A' ? this.deckB : this.deckA;
+            if (topCandidate.zone === nextZone && inactiveDeck.src.includes(topCandidate.url)) {
+              preloadedTrack = topCandidate;
+            }
+          }
+          
+          if (preloadedTrack) {
+            this.log(`Predictive DJ: Transitioning instantly to preloaded candidate '${preloadedTrack.title}' for zone '${nextZone.toUpperCase()}'.`, "ai");
+            this.autoSwitchToTrack(preloadedTrack, nextZone, true);
+          } else {
+            this.autoSwitchToZone(nextZone, bpm);
+          }
+          return;
+        }
+      }
+    } else {
+      // Reset stabilization timers if heart rate falls back to current zone
+      this.zoneChangeStartTime = null;
+      this.potentialZone = null;
     }
     
     this.updatePlaybackRate();
@@ -416,6 +587,56 @@ class AIDJEngine {
     }
   }
 
+  getCombinedMatchScore(t, targetBpm, targetEnergy, playSection, varietyPenalty = 0) {
+    // 1. Biometric Proximity (BPM score + Energy score)
+    const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, targetBpm, playSection);
+    const bpmDiff = Math.abs(effectiveBpm - targetBpm);
+    const bpmScore = Math.min(100, (bpmDiff / 25) * 100);
+    
+    let bestChunkDiff = 1.0;
+    if (t.chunks && t.chunks.length > 0) {
+      for (const c of t.chunks) {
+        const isPlayed = this.playedChunksHistory.some(h => h.trackId === t.id && h.startTime === c.startTime);
+        if (isPlayed) continue;
+        const diff = Math.abs(c.vector[0] - targetEnergy);
+        if (diff < bestChunkDiff) bestChunkDiff = diff;
+      }
+    } else {
+      const normalizedSecs = this.getNormalizedSections(t);
+      const matchedSec = normalizedSecs.find(s => s.type === playSection);
+      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
+      bestChunkDiff = Math.abs(sectionEnergy - targetEnergy);
+    }
+    const energyScore = bestChunkDiff * 100;
+    const bioScore = (bpmScore * 0.4) + (energyScore * 0.6); // 50% weight total
+    
+    // 2. Spectral Similarity (Cosine similarity against current chunk)
+    const activeDeck = this.getActiveDeck();
+    let currentChunk = null;
+    if (this.currentTrack && this.currentTrack.chunks && this.currentTrack.chunks.length > 0 && activeDeck) {
+      const time = activeDeck.currentTime;
+      currentChunk = this.currentTrack.chunks.find(c => time >= c.startTime && time < c.endTime) || this.currentTrack.chunks[this.currentTrack.chunks.length - 1];
+    }
+    
+    let maxSim = 0.5; // neutral default
+    if (currentChunk && t.chunks && t.chunks.length > 0) {
+      for (const c of t.chunks) {
+        const sim = this.cosineSimilarity(currentChunk.vector, c.vector);
+        if (sim > maxSim) maxSim = sim;
+      }
+    }
+    const spectralScore = (1.0 - maxSim) * 100; // 30% weight total
+    
+    // 3. Harmonic Key Compatibility
+    let keyScore = 0.5;
+    if (this.currentTrack && this.currentTrack.key && t.key) {
+      keyScore = this.getHarmonicCompatibility(this.currentTrack.key, t.key);
+    }
+    const harmonicScore = (1.0 - keyScore) * 100; // 20% weight total
+    
+    return (bioScore * 0.5) + (spectralScore * 0.3) + (harmonicScore * 0.2) + varietyPenalty;
+  }
+
   autoSwitchToZone(targetZone, bpm) {
     const tracksPool = window.TRACKS || [];
     if (tracksPool.length === 0) return;
@@ -430,34 +651,13 @@ class AIDJEngine {
     let freshCandidates = candidates.filter(t => !this.playedHistory.includes(t.id));
     if (freshCandidates.length === 0) freshCandidates = candidates;
     
-    // Custom Compatibility Match Score: combines BPM speed matching (40%) and chunk energy level matching (60%)
     const targetEnergy = targetZone === 'peak' ? 0.95 : (targetZone === 'cardio' ? 0.75 : 0.45);
+    const targetSection = targetZone === 'peak' ? 'drop' : (targetZone === 'cardio' ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
-      // Find the best chunk in this candidate track that matches targetEnergy AND has not been played recently
-      let bestChunkDiff = 1.0;
-      if (t.chunks && t.chunks.length > 0) {
-        for (const c of t.chunks) {
-          const isPlayed = this.playedChunksHistory.some(h => h.trackId === t.id && h.startTime === c.startTime);
-          if (isPlayed) continue;
-          const diff = Math.abs(c.vector[0] - targetEnergy); // Dimension 0 = RMS energy
-          if (diff < bestChunkDiff) bestChunkDiff = diff;
-        }
-      } else {
-        // Fallback: check global energy
-        bestChunkDiff = Math.abs((t.energy || 0.5) - targetEnergy);
-      }
-      
-      const targetSection = targetZone === 'peak' ? 'drop' : (targetZone === 'cardio' ? 'verse' : 'intro');
-      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, bpm, targetSection);
-      const bpmDiff = Math.abs(effectiveBpm - bpm);
-      const bpmScore = Math.min(100, (bpmDiff / 25) * 100); // 0 error at 0 diff, 100 error at 25 bpm diff
-      const energyScore = bestChunkDiff * 100;
-      
       const historyIndex = this.playedHistory.indexOf(t.id);
       const varietyPenalty = historyIndex !== -1 ? (historyIndex / this.playedHistory.length) * 20 : 0;
-      
-      return (bpmScore * 0.4) + (energyScore * 0.6) + varietyPenalty;
+      return this.getCombinedMatchScore(t, bpm, targetEnergy, targetSection, varietyPenalty);
     };
     
     let targetTrack = null;
@@ -618,6 +818,7 @@ class AIDJEngine {
         let rate = this.heartRate / effectiveBpm;
         rate = Math.max(0.80, Math.min(1.30, rate)); // Relaxed clamping to 0.80 - 1.30 to allow wider tempo matching
         inactiveDeck.playbackRate = rate;
+        this.updatePitchShifterForDeck(this.activeDeck === 'A' ? 'B' : 'A', rate);
         
         // Silence inactive deck before play
         inactiveGain.gain.setValueAtTime(0.001, this.audioCtx.currentTime);
@@ -643,9 +844,7 @@ class AIDJEngine {
             activeFilter.frequency.setValueAtTime(80, fadeNow);
             activeFilter.frequency.exponentialRampToValueAtTime(3000, fadeNow + crossfadeTime);
             
-            activeGain.gain.cancelScheduledValues(fadeNow);
-            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, crossfadeTime);
             
             // Incoming deck low-passed to introduce melody first, opening up fully by the end
             inactiveFilter.type = 'lowpass';
@@ -653,9 +852,7 @@ class AIDJEngine {
             inactiveFilter.frequency.setValueAtTime(200, fadeNow);
             inactiveFilter.frequency.exponentialRampToValueAtTime(20000, fadeNow + crossfadeTime);
             
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, crossfadeTime);
             
           } else if (style === 'tempo_slam') {
             // --- STYLE 2: TEMPO SLAM MIX ---
@@ -673,18 +870,15 @@ class AIDJEngine {
                 clearInterval(slamInterval);
               } else {
                 const ratio = elapsed / crossfadeTime;
-                activeDeck.playbackRate = startRate + (targetRate - startRate) * ratio;
+                const r = startRate + (targetRate - startRate) * ratio;
+                activeDeck.playbackRate = r;
+                this.updatePitchShifterForDeck(this.activeDeck, r);
               }
             }, 50);
             this.activeTransitionInterval = slamInterval;
             
-            activeGain.gain.cancelScheduledValues(fadeNow);
-            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
-            
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, crossfadeTime);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, crossfadeTime);
             
           } else if (style === 'echo_out') {
             // --- STYLE 3: ECHO DELAY FADE ---
@@ -703,7 +897,7 @@ class AIDJEngine {
               echoTime += beatDuration;
               currentVolume *= 0.65; // decay volume
             }
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, crossfadeTime);
             
             // Low-pass filter sweeps down progressively to sound muffled/cavernous on echo tail
             activeFilter.type = 'lowpass';
@@ -711,10 +905,7 @@ class AIDJEngine {
             activeFilter.frequency.setValueAtTime(20000, fadeNow);
             activeFilter.frequency.exponentialRampToValueAtTime(200, fadeNow + crossfadeTime);
             
-            // Fade in incoming deck
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, crossfadeTime);
             
           } else if (style === 'bass_cut') {
             // --- STYLE 4: BASS CUT (DROP SWAP) ---
@@ -722,16 +913,13 @@ class AIDJEngine {
             inactiveFilter.type = 'highpass';
             inactiveFilter.frequency.setValueAtTime(800, fadeNow);
             
-            activeGain.gain.cancelScheduledValues(fadeNow);
-            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + crossfadeTime);
-            
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, crossfadeTime);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, crossfadeTime);
           } else if (style === 'tape_stop') {
             // --- STYLE 5: TAPE STOP EFFECT ---
             // Ramps outgoing deck playbackRate to near 0.05 over 3 seconds
+            // Disable pitch preservation on the outgoing deck to let the speed ramp change pitch naturally
+            this.updatePitchShifterForDeck(this.activeDeck, 1.0);
             const steps = 30;
             const stepTime = 3000 / steps;
             let currentStep = 0;
@@ -747,17 +935,15 @@ class AIDJEngine {
               }
             }, stepTime);
             
-            activeGain.gain.cancelScheduledValues(fadeNow);
-            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + 3.0);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, 3.0);
             
             // Fade in incoming deck
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, crossfadeTime);
           } else if (style === 'pitch_riser') {
             // --- STYLE 6: PITCH RISER ---
             // Ramps outgoing deck playbackRate up to 1.5x while highpassing it
+            // Disable pitch preservation on the outgoing deck to let the speed ramp change pitch naturally
+            this.updatePitchShifterForDeck(this.activeDeck, 1.0);
             const steps = 40;
             const stepTime = 3000 / steps;
             let currentStep = 0;
@@ -778,20 +964,14 @@ class AIDJEngine {
             activeFilter.frequency.setValueAtTime(80, fadeNow);
             activeFilter.frequency.exponentialRampToValueAtTime(4000, fadeNow + 3.0);
             
-            activeGain.gain.cancelScheduledValues(fadeNow);
-            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + 3.0);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, 3.0);
             
             // Fade in incoming deck
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + crossfadeTime);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, crossfadeTime);
           } else if (style === 'dramatic_swell') {
             // --- STYLE 7: DRAMATIC FILTER SWELL ---
             // Outgoing deck fades out quickly
-            activeGain.gain.cancelScheduledValues(fadeNow);
-            activeGain.gain.setValueAtTime(activeGain.gain.value, fadeNow);
-            activeGain.gain.linearRampToValueAtTime(0.0, fadeNow + 3.0);
+            this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, 3.0);
             
             // Incoming deck highpassed, then sweeps down to normal
             inactiveFilter.type = 'highpass';
@@ -799,9 +979,7 @@ class AIDJEngine {
             inactiveFilter.frequency.setValueAtTime(2000, fadeNow);
             inactiveFilter.frequency.exponentialRampToValueAtTime(20, fadeNow + 6.0);
             
-            inactiveGain.gain.cancelScheduledValues(fadeNow);
-            inactiveGain.gain.setValueAtTime(0.001, fadeNow);
-            inactiveGain.gain.linearRampToValueAtTime(0.8, fadeNow + 6.0);
+            this.applyEqualPowerFade(inactiveGain.gain, 0.0, 0.8, fadeNow, 6.0);
           }
           
           // White noise riser during crossfade
@@ -817,7 +995,9 @@ class AIDJEngine {
             // Swap active deck reference
             this.updateTrackState(targetTrack);
             this.currentSection = startSec;
+            const outgoingDeckName = this.activeDeck;
             this.activeDeck = this.activeDeck === 'A' ? 'B' : 'A';
+            this.updatePitchShifterForDeck(outgoingDeckName, 1.0); // Reset outgoing pitch shifter
             this.isTransitioning = false;
             this.lastTransitionTime = Date.now() / 1000; // Record timestamp when transition completes
             this.updatePlaybackRate(); // Sync and clamp playbackRate to 0.90 minimum
@@ -873,13 +1053,7 @@ class AIDJEngine {
     const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
-      const normalizedSecs = this.getNormalizedSections(t);
-      const matchedSec = normalizedSecs.find(s => s.type === playSection);
-      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
-      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, targetBpm, playSection);
-      const bpmDiff = Math.abs(effectiveBpm - targetBpm);
-      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
-      return (bpmDiff * 0.5) + (energyDiff * 40);
+      return this.getCombinedMatchScore(t, targetBpm, targetEnergy, playSection);
     };
     
     available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
@@ -937,13 +1111,7 @@ class AIDJEngine {
     const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
     
     const getMatchScore = (t) => {
-      const normalizedSecs = this.getNormalizedSections(t);
-      const matchedSec = normalizedSecs.find(s => s.type === playSection);
-      const sectionEnergy = matchedSec ? matchedSec.energy : (t.energy || 0.5);
-      const effectiveBpm = this.getEffectiveBpm(t.id, t.bpm, targetBpm, playSection);
-      const bpmDiff = Math.abs(effectiveBpm - targetBpm);
-      const energyDiff = Math.abs(sectionEnergy - targetEnergy);
-      return (bpmDiff * 0.6) + (energyDiff * 100 * 0.4);
+      return this.getCombinedMatchScore(t, targetBpm, targetEnergy, playSection);
     };
     
     available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
@@ -1108,9 +1276,7 @@ class AIDJEngine {
         activeFilter.frequency.setValueAtTime(500, endNow);
         activeFilter.frequency.exponentialRampToValueAtTime(20000, endNow + 0.8);
         
-        activeGain.gain.cancelScheduledValues(endNow);
-        activeGain.gain.setValueAtTime(0.01, endNow);
-        activeGain.gain.linearRampToValueAtTime(0.8, endNow + 0.8);
+        this.applyEqualPowerFade(activeGain.gain, 0.0, 0.8, endNow, 0.8);
         
         this.isTransitioning = false;
         this.log(`Internal jump complete. Synced to '${targetSection}' section.`, "system");
@@ -1141,6 +1307,38 @@ class AIDJEngine {
     return trackBpm;
   }
 
+  updatePitchShifterForDeck(deckName, rate) {
+    const shifter = deckName === 'A' ? this.pitchShifterA : this.pitchShifterB;
+    if (shifter) {
+      const pitchOffset = (1 / rate) - 1;
+      shifter.setPitchOffset(pitchOffset);
+    }
+  }
+
+  updatePitchShifters(rate) {
+    this.updatePitchShifterForDeck('A', rate);
+    this.updatePitchShifterForDeck('B', rate);
+  }
+
+  applyEqualPowerFade(gainParam, startVal, endVal, startTime, duration) {
+    const steps = 100;
+    const curve = new Float32Array(steps);
+    
+    for (let i = 0; i < steps; i++) {
+      const t = i / (steps - 1);
+      if (startVal > endVal) {
+        // Fade out
+        curve[i] = startVal * Math.cos(t * Math.PI / 2);
+      } else {
+        // Fade in
+        curve[i] = endVal * Math.sin(t * Math.PI / 2);
+      }
+    }
+    
+    gainParam.cancelScheduledValues(startTime);
+    gainParam.setValueCurveAtTime(curve, startTime, duration);
+  }
+
   updatePlaybackRate() {
     if (!this.currentTrack) return;
     
@@ -1159,6 +1357,7 @@ class AIDJEngine {
       // Set playback rate on both decks so they match tempo seamlessly
       this.deckA.playbackRate = rate;
       this.deckB.playbackRate = rate;
+      this.updatePitchShifters(rate);
     }
     
     this.onStateChange();
@@ -1789,16 +1988,23 @@ class AIDJEngine {
   async lazyAnalyzeTrack(track) {
     if (track.isAnalyzed || track.isAnalyzing || track.url.startsWith('blob:')) return;
     
-    // Check persistence cache first
-    const cached = localStorage.getItem(`ai_dj_analysis_${track.id}`);
+    // Check IndexedDB persistence cache first
+    let cached = null;
+    try {
+      cached = await this.db.get(track.id);
+    } catch (dbErr) {
+      this.log(`IndexedDB read failed: ${dbErr.message}`, "warn");
+    }
+    
     if (cached) {
       try {
-        const data = JSON.parse(cached);
-        track.bpm      = data.bpm;
-        track.sections = data.sections;
+        track.bpm      = cached.bpm;
+        track.sections = cached.sections;
+        track.key      = cached.key || null;
+        
         // Restore chunk embeddings (Float32Arrays serialized as plain number arrays)
-        if (data.chunks && data.chunks.length > 0) {
-          track.chunks = data.chunks.map(c => ({
+        if (cached.chunks && cached.chunks.length > 0) {
+          track.chunks = cached.chunks.map(c => ({
             startTime: c.startTime,
             endTime:   c.endTime,
             vector:    new Float32Array(c.vector)
@@ -1806,12 +2012,14 @@ class AIDJEngine {
           this.log(`[CACHE] Restored ${track.chunks.length} chunk embeddings for '${track.title}'`, "system");
         }
         track.isAnalyzed = true;
-        this.log(`[CACHE] Restored full analysis for '${track.title}' from localStorage`, "system");
+        this.log(`[CACHE] Restored full analysis for '${track.title}' from IndexedDB`, "system");
         this.updatePlaybackRate();
         this.onStateChange();
         return;
       } catch (e) {
-        localStorage.removeItem(`ai_dj_analysis_${track.id}`);
+        try {
+          await this.db.delete(track.id);
+        } catch (dbErr) {}
       }
     }
 
@@ -1820,18 +2028,24 @@ class AIDJEngine {
       await this.loadAndAnalyzeTrack(track);
       track.isAnalyzed = true;
       
-      // Persist to localStorage (serialize Float32Arrays → plain arrays for JSON)
+      // Persist to IndexedDB (serialize Float32Arrays → plain arrays for storage)
       if (track.chunks) {
         const chunksForCache = track.chunks.map(c => ({
           startTime: c.startTime,
           endTime:   c.endTime,
           vector:    Array.from(c.vector)
         }));
-        localStorage.setItem(`ai_dj_analysis_${track.id}`, JSON.stringify({
-          bpm:      track.bpm,
-          sections: track.sections,
-          chunks:   chunksForCache
-        }));
+        try {
+          await this.db.set(track.id, {
+            bpm:      track.bpm,
+            sections: track.sections,
+            chunks:   chunksForCache,
+            key:      track.key
+          });
+          this.log(`[CACHE] Saved full analysis for '${track.title}' to IndexedDB`, "system");
+        } catch (dbErr) {
+          this.log(`IndexedDB write failed: ${dbErr.message}`, "warn");
+        }
       }
     } catch (e) {
       this.log(`Lazy analysis failed for '${track.title}': ${e.message}`, "warn");
@@ -1897,6 +2111,97 @@ class AIDJEngine {
     }
   }
 
+  detectKey(channelData, sampleRate) {
+    const fftSize = 4096;
+    const hopSize = Math.floor(channelData.length / 100); // Analyze 100 frames evenly
+    const chroma = new Float32Array(12);
+    
+    for (let offset = 0; offset + fftSize <= channelData.length; offset += hopSize) {
+      const real = new Float32Array(fftSize);
+      const imag = new Float32Array(fftSize);
+      for (let i = 0; i < fftSize; i++) {
+        real[i] = channelData[offset + i];
+      }
+      this._fft(real, imag, fftSize);
+      
+      for (let bin = 1; bin < fftSize / 2; bin++) {
+        const freq = bin * sampleRate / fftSize;
+        if (freq < 80 || freq > 2000) continue;
+        const midiNote = 12 * Math.log2(freq / 440) + 69;
+        const pitchClass = Math.round(midiNote) % 12;
+        const mag = Math.sqrt(real[bin] * real[bin] + imag[bin] * imag[bin]);
+        chroma[pitchClass] += mag;
+      }
+    }
+    
+    const majorProfile = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+    const minorProfile = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+    
+    const correlation = (x, y) => {
+      let meanX = 0, meanY = 0;
+      for (let i = 0; i < 12; i++) { meanX += x[i]; meanY += y[i]; }
+      meanX /= 12; meanY /= 12;
+      
+      let num = 0, denX = 0, denY = 0;
+      for (let i = 0; i < 12; i++) {
+        const diffX = x[i] - meanX;
+        const diffY = y[i] - meanY;
+        num += diffX * diffY;
+        denX += diffX * diffX;
+        denY += diffY * diffY;
+      }
+      if (denX === 0 || denY === 0) return 0;
+      return num / Math.sqrt(denX * denY);
+    };
+    
+    let bestScore = -1;
+    let bestKey = '1A';
+    
+    const camelotMaj = ['8B', '3B', '10B', '5B', '12B', '7B', '2B', '9B', '4B', '11B', '6B', '1B'];
+    const camelotMin = ['5A', '12A', '7A', '2A', '9A', '4A', '11A', '6A', '1A', '8A', '3A', '10A'];
+    
+    for (let keyIdx = 0; keyIdx < 12; keyIdx++) {
+      const shiftedChroma = new Float32Array(12);
+      for (let i = 0; i < 12; i++) {
+        shiftedChroma[i] = chroma[(i + keyIdx) % 12];
+      }
+      
+      const majScore = correlation(shiftedChroma, majorProfile);
+      if (majScore > bestScore) {
+        bestScore = majScore;
+        bestKey = camelotMaj[keyIdx];
+      }
+      
+      const minScore = correlation(shiftedChroma, minorProfile);
+      if (minScore > bestScore) {
+        bestScore = minScore;
+        bestKey = camelotMin[keyIdx];
+      }
+    }
+    
+    return bestKey;
+  }
+
+  getHarmonicCompatibility(key1, key2) {
+    if (!key1 || !key2) return 0.5;
+    
+    const num1 = parseInt(key1);
+    const letter1 = key1.slice(-1);
+    const num2 = parseInt(key2);
+    const letter2 = key2.slice(-1);
+    
+    if (num1 === num2 && letter1 === letter2) return 1.0;
+    
+    const diff = Math.abs(num1 - num2);
+    const wrappedDiff = Math.min(diff, 12 - diff);
+    
+    if (wrappedDiff === 0 && letter1 !== letter2) return 0.9;
+    if (wrappedDiff === 1 && letter1 === letter2) return 0.8;
+    if (wrappedDiff === 1 && letter1 !== letter2) return 0.5;
+    
+    return 0.0;
+  }
+
   analyzeAudioBuffer(buffer) {
     const sampleRate  = buffer.sampleRate;
     const channelData = buffer.getChannelData(0); // Left channel
@@ -1907,13 +2212,16 @@ class AIDJEngine {
     // 2. Structural energy segmentation (Intro, Verse, Drop, Cooldown)
     const sections = this.detectSections(channelData, sampleRate);
     
-    // 3. Chunk embeddings — 7-dim feature vectors per tempo-adaptive window (Stage 1)
+    // 3. Musical key extraction via chroma pitch-class profiles
+    const key = this.detectKey(channelData, sampleRate);
+    
+    // 4. Chunk embeddings — 7-dim feature vectors per tempo-adaptive window (Stage 1)
     const t0 = performance.now();
     const chunks = this.embedChunks(channelData, sampleRate, bpm, firstPeak);
     const dt = (performance.now() - t0).toFixed(0);
     this.log(`[EMBED] Computed ${chunks.length} dynamic chunks (8-beat grid, 50% overlap) in ${dt}ms`, "ai");
     
-    return { bpm, sections, chunks };
+    return { bpm, sections, chunks, key };
   }
 
   detectBPM(channelData, sampleRate) {
@@ -2263,15 +2571,12 @@ Reply ONLY with valid JSON — no markdown, no prose:
 
     try {
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${this.geminiApiKey}`,
+        `/api/dj-brain`,
         {
           method:  'POST',
           headers: { 'Content-Type': 'application/json' },
-          body:    JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.3, maxOutputTokens: 120 }
-          }),
-          signal: AbortSignal.timeout(5000) // 5s hard timeout
+          body:    JSON.stringify({ prompt }),
+          signal: AbortSignal.timeout(800) // 800ms race timeout
         }
       );
       if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
@@ -2387,4 +2692,250 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = AIDJEngine;
 } else {
   window.AIDJEngine = AIDJEngine;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// CHRIS WILSON'S JUNGLE PITCH SHIFTER
+// ─────────────────────────────────────────────────────────────────────
+
+function createFadeBuffer(context, activeTime, fadeTime) {
+    var length1 = activeTime * context.sampleRate;
+    var length2 = (activeTime - 2*fadeTime) * context.sampleRate;
+    var length = length1 + length2;
+    var buffer = context.createBuffer(1, length, context.sampleRate);
+    var p = buffer.getChannelData(0);
+        
+    var fadeLength = fadeTime * context.sampleRate;
+    var fadeIndex1 = fadeLength;
+    var fadeIndex2 = length1 - fadeLength;
+    
+    for (var i = 0; i < length1; ++i) {
+        var value;
+        if (i < fadeIndex1) {
+            value = Math.sqrt(i / fadeLength);
+        } else if (i >= fadeIndex2) {
+            value = Math.sqrt(1 - (i - fadeIndex2) / fadeLength);
+        } else {
+            value = 1;
+        }
+        p[i] = value;
+    }
+    for (var i = length1; i < length; ++i) {
+        p[i] = 0;
+    }
+    return buffer;
+}
+
+function createDelayTimeBuffer(context, activeTime, fadeTime, shiftUp) {
+    var length1 = activeTime * context.sampleRate;
+    var length2 = (activeTime - 2*fadeTime) * context.sampleRate;
+    var length = length1 + length2;
+    var buffer = context.createBuffer(1, length, context.sampleRate);
+    var p = buffer.getChannelData(0);
+    
+    for (var i = 0; i < length1; ++i) {
+        if (shiftUp) {
+            p[i] = (length1 - i) / length;
+        } else {
+            p[i] = i / length1;
+        }
+    }
+    for (var i = length1; i < length; ++i) {
+        p[i] = 0;
+    }
+    return buffer;
+}
+
+class Jungle {
+  constructor(context) {
+    this.context = context;
+    this.input = context.createGain();
+    this.output = context.createGain();
+    
+    var delayTime = 0.100;
+    var fadeTime = 0.050;
+    var bufferTime = 0.100;
+    
+    var mod1 = context.createBufferSource();
+    var mod2 = context.createBufferSource();
+    var mod3 = context.createBufferSource();
+    var mod4 = context.createBufferSource();
+    
+    this.shiftDownBuffer = createDelayTimeBuffer(context, bufferTime, fadeTime, false);
+    this.shiftUpBuffer = createDelayTimeBuffer(context, bufferTime, fadeTime, true);
+    
+    mod1.buffer = this.shiftDownBuffer;
+    mod2.buffer = this.shiftDownBuffer;
+    mod3.buffer = this.shiftUpBuffer;
+    mod4.buffer = this.shiftUpBuffer;
+    
+    mod1.loop = true;
+    mod2.loop = true;
+    mod3.loop = true;
+    mod4.loop = true;
+
+    var mod1Gain = context.createGain();
+    var mod2Gain = context.createGain();
+    var mod3Gain = context.createGain();
+    mod3Gain.gain.value = 0;
+    var mod4Gain = context.createGain();
+    mod4Gain.gain.value = 0;
+
+    mod1.connect(mod1Gain);
+    mod2.connect(mod2Gain);
+    mod3.connect(mod3Gain);
+    mod4.connect(mod4Gain);
+
+    var modGain1 = context.createGain();
+    var modGain2 = context.createGain();
+
+    var delay1 = context.createDelay();
+    var delay2 = context.createDelay();
+    
+    mod1Gain.connect(modGain1);
+    mod2Gain.connect(modGain2);
+    mod3Gain.connect(modGain1);
+    mod4Gain.connect(modGain2);
+    
+    modGain1.connect(delay1.delayTime);
+    modGain2.connect(delay2.delayTime);
+
+    var fade1 = context.createBufferSource();
+    var fade2 = context.createBufferSource();
+    var fadeBuffer = createFadeBuffer(context, bufferTime, fadeTime);
+    
+    fade1.buffer = fadeBuffer;
+    fade2.buffer = fadeBuffer;
+    fade1.loop = true;
+    fade2.loop = true;
+
+    var mix1 = context.createGain();
+    var mix2 = context.createGain();
+    mix1.gain.value = 0;
+    mix2.gain.value = 0;
+
+    fade1.connect(mix1.gain);    
+    fade2.connect(mix2.gain);
+        
+    this.input.connect(delay1);
+    this.input.connect(delay2);    
+    delay1.connect(mix1);
+    delay2.connect(mix2);
+    mix1.connect(this.output);
+    mix2.connect(this.output);
+    
+    var t = context.currentTime + 0.050;
+    var t2 = t + bufferTime - fadeTime;
+    mod1.start(t);
+    mod2.start(t2);
+    mod3.start(t);
+    mod4.start(t2);
+    fade1.start(t);
+    fade2.start(t2);
+
+    this.mod1 = mod1;
+    this.mod2 = mod2;
+    this.mod1Gain = mod1Gain;
+    this.mod2Gain = mod2Gain;
+    this.mod3Gain = mod3Gain;
+    this.mod4Gain = mod4Gain;
+    this.modGain1 = modGain1;
+    this.modGain2 = modGain2;
+    this.fade1 = fade1;
+    this.fade2 = fade2;
+    this.mix1 = mix1;
+    this.mix2 = mix2;
+    this.delay1 = delay1;
+    this.delay2 = delay2;
+    this.defaultDelayTime = delayTime;
+    
+    this.setDelay(delayTime);
+  }
+  
+  setDelay(delayTime) {
+    this.modGain1.gain.setTargetAtTime(0.5 * delayTime, 0, 0.010);
+    this.modGain2.gain.setTargetAtTime(0.5 * delayTime, 0, 0.010);
+  }
+  
+  setPitchOffset(mult) {
+    if (mult > 0) { // pitch up
+      this.mod1Gain.gain.value = 0;
+      this.mod2Gain.gain.value = 0;
+      this.mod3Gain.gain.value = 1;
+      this.mod4Gain.gain.value = 1;
+    } else { // pitch down
+      this.mod1Gain.gain.value = 1;
+      this.mod2Gain.gain.value = 1;
+      this.mod3Gain.gain.value = 0;
+      this.mod4Gain.gain.value = 0;
+    }
+    this.setDelay(this.defaultDelayTime * Math.abs(mult));
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// INDEXEDDB FEATURE EMBEDDINGS CACHE DATABASE
+// ─────────────────────────────────────────────────────────────────────
+
+class DJDatabase {
+  constructor() {
+    this.dbName = 'AIDJFeatureCache';
+    this.dbVersion = 1;
+    this.storeName = 'features';
+    this.db = null;
+  }
+  
+  init() {
+    return new Promise((resolve, reject) => {
+      if (this.db) return resolve(this.db);
+      const request = indexedDB.open(this.dbName, this.dbVersion);
+      request.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(this.storeName)) {
+          db.createObjectStore(this.storeName, { keyPath: 'trackId' });
+        }
+      };
+      request.onsuccess = (e) => {
+        this.db = e.target.result;
+        resolve(this.db);
+      };
+      request.onerror = (e) => reject(e.target.error);
+    });
+  }
+  
+  get(trackId) {
+    return this.init().then(db => {
+      return new Promise((resolve, reject) => {
+        const transaction = db.transaction(this.storeName, 'readonly');
+        const store = transaction.objectStore(this.storeName);
+        const request = store.get(trackId);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    });
+  }
+  
+  set(trackId, data) {
+    return this.init().then(db => {
+      return new Promise((resolve, reject) => {
+        const transaction = db.transaction(this.storeName, 'readwrite');
+        const store = transaction.objectStore(this.storeName);
+        const request = store.put({ trackId, ...data });
+        request.onsuccess = () => resolve();
+        request.onerror = () => reject(request.error);
+      });
+    });
+  }
+
+  delete(trackId) {
+    return this.init().then(db => {
+      return new Promise((resolve, reject) => {
+        const transaction = db.transaction(this.storeName, 'readwrite');
+        const store = transaction.objectStore(this.storeName);
+        const request = store.delete(trackId);
+        request.onsuccess = () => resolve();
+        request.onerror = () => reject(request.error);
+      });
+    });
+  }
 }

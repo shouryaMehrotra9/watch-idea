@@ -194,31 +194,38 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Restore saved key on page load
-  const savedKey = localStorage.getItem('ai_dj_gemini_key');
-  if (savedKey) {
-    if (savedKey.includes("Invalid key") || savedKey.includes("Must start with")) {
-      localStorage.removeItem('ai_dj_gemini_key');
-      logToConsole('[GEMINI] Cleared corrupted key from localStorage. Please enter a valid API key.', 'warn');
-    } else {
-      geminiKeyInput.value  = savedKey;
-      djEngine.geminiApiKey = savedKey;
-      setGeminiStatus(true);
-      logToConsole('[GEMINI] API key restored from localStorage. AI Brain active.', 'ai');
-    }
-  }
+  // Restore saved key status on page load from proxy server
+  fetch('/api/key-status')
+    .then(res => res.json())
+    .then(data => {
+      if (data.hasKey) {
+        geminiKeyInput.value = '••••••••••••••••••••'; // mask key
+        djEngine.geminiApiKey = 'PROXY_CONNECTED'; // indicator flag
+        setGeminiStatus(true);
+        logToConsole('[GEMINI] Proxy server is configured with API key. AI Brain active.', 'ai');
+      }
+    })
+    .catch(err => {
+      logToConsole('[GEMINI] Failed to fetch proxy key status: ' + err.message, 'warn');
+    });
 
-  geminiSaveBtn.addEventListener('click', () => {
-    const existingKey = localStorage.getItem('ai_dj_gemini_key');
-    if (existingKey) {
-      // Already connected — disconnect
-      localStorage.removeItem('ai_dj_gemini_key');
-      djEngine.geminiApiKey = null;
-      geminiKeyInput.value  = '';
-      setGeminiStatus(false);
-      logToConsole('[GEMINI] API key removed. Falling back to cosine similarity matching.', 'warn');
+  geminiSaveBtn.addEventListener('click', async () => {
+    const isConnected = geminiSaveBtn.textContent === 'Disconnect';
+    if (isConnected) {
+      // Disconnect: call API
+      try {
+        const res = await fetch('/api/disconnect-key', { method: 'POST' });
+        if (res.ok) {
+          djEngine.geminiApiKey = null;
+          geminiKeyInput.value = '';
+          setGeminiStatus(false);
+          logToConsole('[GEMINI] Proxy API key removed. Falling back to local cosine similarity.', 'warn');
+        }
+      } catch (err) {
+        logToConsole('[GEMINI] Failed to disconnect key: ' + err.message, 'warn');
+      }
     } else {
-      // Save new key
+      // Connect new key: post to server proxy
       const key = geminiKeyInput.value.trim();
       if (!key || key.length < 10) {
         logToConsole('[GEMINI] Invalid key length. Key must be at least 10 characters long.', 'warn');
@@ -226,10 +233,26 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => geminiKeyInput.style.borderColor = '', 1500);
         return;
       }
-      localStorage.setItem('ai_dj_gemini_key', key);
-      djEngine.geminiApiKey = key;
-      setGeminiStatus(true);
-      logToConsole('[GEMINI] API key saved. AI Brain will now decide transitions via Gemini 2.0 Flash.', 'ai');
+      
+      try {
+        const res = await fetch('/api/setup-key', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key })
+        });
+        
+        if (res.ok) {
+          djEngine.geminiApiKey = 'PROXY_CONNECTED';
+          geminiKeyInput.value = '••••••••••••••••••••'; // mask key
+          setGeminiStatus(true);
+          logToConsole('[GEMINI] API key successfully set on proxy server. AI Brain active.', 'ai');
+        } else {
+          const errData = await res.json();
+          logToConsole(`[GEMINI] Failed to configure key: ${errData.message}`, 'warn');
+        }
+      } catch (err) {
+        logToConsole('[GEMINI] Failed to configure key: ' + err.message, 'warn');
+      }
     }
   });
 
