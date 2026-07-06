@@ -982,6 +982,7 @@ class AIDJEngine {
             // Disable pitch preservation on the outgoing deck to let the speed ramp change pitch naturally
             this.connectDeckNodes(this.activeDeck, false);
             this.updatePitchShifterForDeck(this.activeDeck, 1.0);
+            if (this.activeTransitionInterval) clearInterval(this.activeTransitionInterval);
             const steps = 30;
             const stepTime = 3000 / steps;
             let currentStep = 0;
@@ -990,12 +991,14 @@ class AIDJEngine {
               currentStep++;
               const progress = currentStep / steps;
               if (activeDeck && activeDeck.play) {
-                activeDeck.playbackRate = startRate - (startRate - 0.05) * progress;
+                const targetVal = startRate - (startRate - 0.08) * progress;
+                activeDeck.playbackRate = Math.max(0.08, Math.min(16.0, targetVal));
               }
               if (currentStep >= steps) {
                 clearInterval(intervalId);
               }
             }, stepTime);
+            this.activeTransitionInterval = intervalId;
             
             this.applyEqualPowerFade(activeGain.gain, activeGain.gain.value, 0.0, fadeNow, 3.0);
             
@@ -1007,6 +1010,7 @@ class AIDJEngine {
             // Disable pitch preservation on the outgoing deck to let the speed ramp change pitch naturally
             this.connectDeckNodes(this.activeDeck, false);
             this.updatePitchShifterForDeck(this.activeDeck, 1.0);
+            if (this.activeTransitionInterval) clearInterval(this.activeTransitionInterval);
             const steps = 40;
             const stepTime = 3000 / steps;
             let currentStep = 0;
@@ -1015,12 +1019,14 @@ class AIDJEngine {
               currentStep++;
               const progress = currentStep / steps;
               if (activeDeck && activeDeck.play) {
-                activeDeck.playbackRate = startRate + (1.5 - startRate) * progress;
+                const targetVal = startRate + (1.5 - startRate) * progress;
+                activeDeck.playbackRate = Math.max(0.08, Math.min(16.0, targetVal));
               }
               if (currentStep >= steps) {
                 clearInterval(intervalId);
               }
             }, stepTime);
+            this.activeTransitionInterval = intervalId;
             
             activeFilter.type = 'highpass';
             activeFilter.frequency.cancelScheduledValues(fadeNow);
