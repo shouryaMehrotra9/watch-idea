@@ -2113,7 +2113,7 @@ class AIDJEngine {
 
   detectKey(channelData, sampleRate) {
     const fftSize = 4096;
-    const hopSize = Math.floor(channelData.length / 100); // Analyze 100 frames evenly
+    const hopSize = Math.max(1, Math.floor(channelData.length / 100)); // Analyze 100 frames evenly
     const chroma = new Float32Array(12);
     
     for (let offset = 0; offset + fftSize <= channelData.length; offset += hopSize) {
