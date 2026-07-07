@@ -1548,11 +1548,11 @@ class AIDJEngine {
   checkDynamicEnergyMismatch() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
-    // Settling Buffer Guard: Wait 12 seconds after any song load or internal section jump
+    // Settling Buffer Guard: Wait 30 seconds after any song load or internal section jump
     const activeDeck = this.getActiveDeck();
     const playhead = activeDeck.currentTime;
     const elapsedSinceSongStart = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
-    if (elapsedSinceSongStart < 12.0) {
+    if (elapsedSinceSongStart < 30.0) {
       return; // Skip pacing checks to let the transition finish settling
     }
     
@@ -1578,11 +1578,11 @@ class AIDJEngine {
   checkTempoMismatch() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
-    // Settling Buffer Guard: Wait 12 seconds after any song load or internal section jump
+    // Settling Buffer Guard: Wait 30 seconds after any song load or internal section jump
     const activeDeck = this.getActiveDeck();
     const playhead = activeDeck.currentTime;
     const elapsedSinceSongStart = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
-    if (elapsedSinceSongStart < 12.0) {
+    if (elapsedSinceSongStart < 30.0) {
       return; // Skip pacing checks to let the transition finish settling
     }
     
@@ -1617,13 +1617,19 @@ class AIDJEngine {
       }
     }
   }
-
   checkSectionCues() {
     if (!this.currentTrack || this.isTransitioning || this.isSynthFallbackActive) return;
     
+    // Strict Guard: Enforce 30s minimum playback before checking ANY automatic transition cues
+    const activeDeck = this.getActiveDeck();
+    if (!activeDeck) return;
+    const playhead = activeDeck.currentTime;
+    const elapsed = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
+    if (elapsed < 30.0) {
+      return;
+    }
+    
     // Predictive Loading: If we are 15s away from a potential transition, pre-buffer the next best track
-    let time = this.getActiveDeck().currentTime;
-    let elapsed = time - this.trackPlayStartTime;
     const isApproachingThreshold = elapsed >= this.targetSliceDuration - 20;
     
     if (isApproachingThreshold && !this.isPreloading) {
@@ -1641,32 +1647,32 @@ class AIDJEngine {
     }
     if (this.isTransitioning) return;
     
-    time = this.getActiveDeck().currentTime;
+    const activeTime = this.getActiveDeck().currentTime;
     const duration = this.getActiveDeck().duration;
-    elapsed = time - this.trackPlayStartTime;
+    const activeElapsed = activeTime - this.trackPlayStartTime;
     const crossfadeTime = this.heartRate >= 145 ? 6.0 : 12.0; // Matches dynamic transition durations
     
     // Guard: Force the track to play for a minimum duration to prevent rapid 8s track-hopping
     const minPlayTime = Math.min(30, this.targetSliceDuration * 0.6);
-    const isApproachingFileEnd = duration && (time >= duration - 4.0);
+    const isApproachingFileEnd = duration && (activeTime >= duration - 4.0);
     
-    if (elapsed < minPlayTime && !isApproachingFileEnd) {
+    if (activeElapsed < minPlayTime && !isApproachingFileEnd) {
       return; // Under minimum play time cooldown, skip evaluation
     }
     
     // Determine current section end time
-    const secInfo = this.getCurrentSectionInfo(time);
+    const secInfo = this.getCurrentSectionInfo(activeTime);
     const sectionEnd = secInfo.end;
     
     // Anticipatory Mixing: Transition if we have played long enough AND we are approaching the end of a section
     // OR if the song is about to end naturally, OR if the maximum track duration has been exceeded.
-    const isSliceTimeMet = elapsed >= this.targetSliceDuration - crossfadeTime;
-    const isApproachingSectionEnd = sectionEnd && (time >= sectionEnd - crossfadeTime);
-    const isMaxTimeMet = elapsed >= this.maxTrackPlayDuration - crossfadeTime;
+    const isSliceTimeMet = activeElapsed >= this.targetSliceDuration - crossfadeTime;
+    const isApproachingSectionEnd = sectionEnd && (activeTime >= sectionEnd - crossfadeTime);
+    const isMaxTimeMet = activeElapsed >= this.maxTrackPlayDuration - crossfadeTime;
     
     // Analyze if the next section is a mismatch for the runner's heart rate
     const targetEnergy = this.getTargetEnergy(this.heartRate);
-    const nextEnergy = this.getNextSectionEnergy(time);
+    const nextEnergy = this.getNextSectionEnergy(activeTime);
     let isNextSectionMismatch = false;
     
     if (nextEnergy > 0.0) {
@@ -1690,7 +1696,7 @@ class AIDJEngine {
       const reason = isApproachingFileEnd ? "file ending" : 
                      (isMaxTimeMet ? "max playback duration reached" : 
                      (isNextSectionMismatch ? "next section energy mismatch" : "slice time met"));
-      this.log(`AI DJ Transition triggered (${Math.round(elapsed)}s played, section '${secInfo.name}' ending or max duration reached, reason: ${reason}). Initiating smooth ${crossfadeTime}s crossfade mix...`, "ai");
+      this.log(`AI DJ Transition triggered (${Math.round(activeElapsed)}s played, section '${secInfo.name}' ending or max duration reached, reason: ${reason}). Initiating smooth ${crossfadeTime}s crossfade mix...`, "ai");
       this.nextTrack();
       return;
     }
