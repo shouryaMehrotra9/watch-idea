@@ -72,6 +72,7 @@ class AIDJEngine {
     this.lastTransitionTime = 0; // Timestamp of last transition completion (in seconds)
     this.minPlayTimeBetweenTransitions = 30; // 30 seconds minimum playback cooldown between auto-switches
     this.masterGain = null;
+    this.preloadedTrack = null;
     
     // Fallback Procedural Beat Synthesizer
     this.isSynthFallbackActive = false;
@@ -1135,7 +1136,9 @@ class AIDJEngine {
     };
     
     available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
-    const nextTrack = available[0];
+    const candidates = available.slice(0, 3);
+    const nextTrack = candidates.length > 0 ? candidates[Math.floor(Math.random() * candidates.length)] : tracksPool[0];
+    this.preloadedTrack = nextTrack;
     
     if (nextTrack) {
       this.log(`AI DJ Predictive Loading: Pre-buffering '${nextTrack.title}' for upcoming transition.`, "system");
@@ -1175,37 +1178,43 @@ class AIDJEngine {
     const tracksPool = window.TRACKS || [];
     if (tracksPool.length === 0) return;
     
-    // 1. Filter out the current track, the immediate previous track, and recently played tracks
-    const currentId = this.currentTrack ? this.currentTrack.id : null;
-    const prevId = this.previousTrackId;
+    let nextTrack = this.preloadedTrack;
     
-    let available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId && !this.playedHistory.includes(t.id));
-    
-    // If all other tracks are in history, relax history but strictly enforce current/prev exclusions
-    if (available.length === 0) {
-      this.playedHistory = currentId ? [currentId] : [];
-      if (prevId) this.playedHistory.push(prevId);
-      available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId);
+    if (!nextTrack) {
+      this.log("AI DJ determining next best track...", "info");
+      const currentId = this.currentTrack ? this.currentTrack.id : null;
+      const prevId = this.previousTrackId;
+      
+      let available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId && !this.playedHistory.includes(t.id));
+      
+      if (available.length === 0) {
+        this.playedHistory = currentId ? [currentId] : [];
+        if (prevId) this.playedHistory.push(prevId);
+        available = tracksPool.filter(t => t.id !== currentId && t.id !== prevId);
+      }
+      
+      if (available.length === 0) {
+        available = tracksPool.filter(t => t.id !== currentId);
+      }
+      
+      const targetBpm = this.heartRate;
+      const targetEnergy = targetBpm >= 145 ? 0.95 : (targetBpm >= 110 ? 0.75 : 0.45);
+      const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
+      
+      const getMatchScore = (t) => {
+        return this.getCombinedMatchScore(t, targetBpm, targetEnergy, playSection);
+      };
+      
+      available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
+      
+      const candidates = available.slice(0, 3);
+      nextTrack = candidates.length > 0 ? candidates[Math.floor(Math.random() * candidates.length)] : tracksPool[0];
     }
     
-    // Extreme fallback: if library is very small, just filter out current track
-    if (available.length === 0) {
-      available = tracksPool.filter(t => t.id !== currentId);
-    }
+    this.preloadedTrack = null;
+    this.isPreloading = false;
     
-    // 2. Sort available tracks by weighted match score (BPM matching + section energy matching)
     const targetBpm = this.heartRate;
-    const targetEnergy = targetBpm >= 145 ? 0.95 : (targetBpm >= 110 ? 0.75 : 0.45);
-    const playSection = targetBpm >= 125 ? 'drop' : (targetBpm >= 110 ? 'verse' : 'intro');
-    
-    const getMatchScore = (t) => {
-      return this.getCombinedMatchScore(t, targetBpm, targetEnergy, playSection);
-    };
-    
-    available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
-    
-    const nextTrack = available[0] || tracksPool[0];
-    
     this.log(`AI DJ Recommendation: Selected next best track: '${nextTrack.title}' (Native: ${nextTrack.bpm} BPM, Target: ${targetBpm} BPM).`, "ai");
     this.autoSwitchToTrack(nextTrack, targetZone, true); // true = snappy manual skip
   }

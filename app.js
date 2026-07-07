@@ -1,6 +1,6 @@
 document.addEventListener('DOMContentLoaded', () => {
   // --- STATE VARIABLES ---
-  let activeTrackIndex = 0;
+  let activeTrackIndex = Math.floor(Math.random() * TRACKS.length);
   let workoutSeconds = 0;
   let simulatedDistance = 0.0;
   let simulatedCalories = 0;
