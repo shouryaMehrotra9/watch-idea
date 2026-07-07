@@ -58,6 +58,7 @@ class AIDJEngine {
     this.currentZone = 'cardio';
     this.heartRate = 120;
     this.playbackRate = 1.0;
+    this.stretchEngineMode = 'native';
     this.isTransitioning = false;
     this.currentSection = 'intro';
     
@@ -442,9 +443,9 @@ class AIDJEngine {
 
   updateDynamicSliceDurations() {
     if (this.heartRate >= 145) {
-      // Peak Zone: Megamix Mode! Play short 24s-36s energetic drop slices
-      this.targetSliceDuration = 24;
-      this.maxTrackPlayDuration = 36;
+      // Peak Zone: Megamix Mode! Play short 30s-45s energetic drop slices (enforcing 30s minimum)
+      this.targetSliceDuration = 30;
+      this.maxTrackPlayDuration = 45;
     } else if (this.heartRate >= 110) {
       // Cardio Zone: Balanced mixing (60s-90s radio-style slices)
       this.targetSliceDuration = 60;
@@ -869,13 +870,16 @@ class AIDJEngine {
         // Match playbackRate immediately on load
         const effectiveBpm = this.getEffectiveBpm(targetTrack.id, targetTrack.bpm, this.heartRate, startSec);
         let rate = this.heartRate / effectiveBpm;
-        rate = Math.max(0.80, Math.min(1.30, rate)); // Relaxed clamping to 0.80 - 1.30 to allow wider tempo matching
+        rate = Math.max(0.80, Math.min(1.55, rate)); // Relaxed clamping to 0.80 - 1.55 to allow wider tempo matching
         const inactiveDeckName = this.activeDeck === 'A' ? 'B' : 'A';
-        const useDSP = Math.abs(rate - 1.0) >= 0.01;
+        const useDSP = this.stretchEngineMode === 'dsp' && Math.abs(rate - 1.0) >= 0.01;
         this.connectDeckNodes(inactiveDeckName, useDSP);
-        inactiveDeck.preservesPitch = false;
-        inactiveDeck.webkitPreservesPitch = false;
-        inactiveDeck.mozPreservesPitch = false;
+        
+        const preservesPitch = this.stretchEngineMode === 'native';
+        inactiveDeck.preservesPitch = preservesPitch;
+        inactiveDeck.webkitPreservesPitch = preservesPitch;
+        inactiveDeck.mozPreservesPitch = preservesPitch;
+        
         inactiveDeck.playbackRate = rate;
         if (useDSP) {
           this.updatePitchShifterForDeck(inactiveDeckName, rate);
@@ -1140,11 +1144,19 @@ class AIDJEngine {
   }
 
   nextTrack() {
-    // Guard: if already mid-transition, do nothing (autoSwitchToTrack has its own guard
-    // but we skip the expensive filter/sort work and prevent duplicate log spam)
     if (this.isTransitioning) {
       this.log("nextTrack() called but a transition is already in progress. Skipping.", "warn");
       return;
+    }
+    
+    const activeDeck = this.getActiveDeck();
+    if (activeDeck) {
+      const playhead = activeDeck.currentTime;
+      const elapsed = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
+      if (elapsed < 30.0 && this.currentTrack) {
+        this.log(`AI DJ Guard: Transition requested, but current track '${this.currentTrack.title}' has only played for ${Math.round(elapsed)}s. Enforcing 30s minimum play time.`, "system");
+        return;
+      }
     }
     this.log("AI DJ determining next best track...", "info");
     
@@ -1194,6 +1206,18 @@ class AIDJEngine {
   }
 
   prevTrack() {
+    if (this.isTransitioning) return;
+    
+    const activeDeck = this.getActiveDeck();
+    if (activeDeck) {
+      const playhead = activeDeck.currentTime;
+      const elapsed = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
+      if (elapsed < 30.0 && this.currentTrack) {
+        this.log(`AI DJ Guard: Transition requested, but current track '${this.currentTrack.title}' has only played for ${Math.round(elapsed)}s. Enforcing 30s minimum play time.`, "system");
+        return;
+      }
+    }
+    
     this.log("User clicked Prev. AI DJ reverting to previous track...", "info");
     
     let targetZone = 'warmup';
@@ -1357,6 +1381,10 @@ class AIDJEngine {
   getEffectiveBpm(trackId, trackBpm, targetBpm, currentSection = 'intro') {
     if (!trackBpm || !targetBpm) return trackBpm || 120;
     
+    if (targetBpm >= 170) {
+      return trackBpm;
+    }
+    
     const ratio = targetBpm / trackBpm;
     
     // Universal DJ Constraint: Double-time scaling (ratio >= 1.45) is strictly allowed ONLY during the song's drop section.
@@ -1374,6 +1402,12 @@ class AIDJEngine {
       return trackBpm / 2;
     }
     return trackBpm;
+  }
+
+  setStretchEngineMode(mode) {
+    this.stretchEngineMode = mode;
+    this.log(`Stretching Engine mode set to: ${mode.toUpperCase()}`, "system");
+    this.updatePlaybackRate();
   }
 
   updatePitchShifterForDeck(deckName, rate) {
@@ -1414,7 +1448,7 @@ class AIDJEngine {
     // Calculate speed factor using harmonic effective BPM to support double-time / half-time mixes
     const effectiveBpm = this.getEffectiveBpm(this.currentTrack.id, this.currentTrack.bpm, this.heartRate, this.currentSection);
     let rate = this.heartRate / effectiveBpm;
-    rate = Math.max(0.80, Math.min(1.30, rate));
+    rate = Math.max(0.80, Math.min(1.55, rate));
     
     this.playbackRate = rate;
     
@@ -1424,18 +1458,18 @@ class AIDJEngine {
       }
     } else {
       if (!this.isTransitioning) {
-        const useDSP = Math.abs(rate - 1.0) >= 0.01;
+        const useDSP = this.stretchEngineMode === 'dsp' && Math.abs(rate - 1.0) >= 0.01;
         this.connectDeckNodes('A', useDSP);
         this.connectDeckNodes('B', useDSP);
+        
+        const preservesPitch = this.stretchEngineMode === 'native';
+        this.deckA.preservesPitch = preservesPitch;
+        this.deckA.webkitPreservesPitch = preservesPitch;
+        this.deckA.mozPreservesPitch = preservesPitch;
+        this.deckB.preservesPitch = preservesPitch;
+        this.deckB.webkitPreservesPitch = preservesPitch;
+        this.deckB.mozPreservesPitch = preservesPitch;
       }
-      
-      // Set playback rate on both decks so they match tempo seamlessly
-      this.deckA.preservesPitch = false;
-      this.deckA.webkitPreservesPitch = false;
-      this.deckA.mozPreservesPitch = false;
-      this.deckB.preservesPitch = false;
-      this.deckB.webkitPreservesPitch = false;
-      this.deckB.mozPreservesPitch = false;
       
       this.deckA.playbackRate = rate;
       this.deckB.playbackRate = rate;

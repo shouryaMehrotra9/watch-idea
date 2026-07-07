@@ -47,6 +47,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const consoleTerminal = document.getElementById('consoleTerminal');
   const visPlaybackRate = document.getElementById('visPlaybackRate');
   const statusIndicator = document.getElementById('statusIndicator');
+  const engineNative = document.getElementById('engineNative');
+  const engineDSP = document.getElementById('engineDSP');
   
   const canvasEqualizer = document.getElementById('canvasEqualizer');
   const ctxEq = canvasEqualizer.getContext('2d');
@@ -220,6 +222,20 @@ document.addEventListener('DOMContentLoaded', () => {
       triggerHeartRateChange(bpm);
     });
   });
+
+  // Audio Stretching Engine toggles
+  if (engineNative && engineDSP) {
+    engineNative.addEventListener('click', () => {
+      engineNative.classList.add('active');
+      engineDSP.classList.remove('active');
+      djEngine.setStretchEngineMode('native');
+    });
+    engineDSP.addEventListener('click', () => {
+      engineDSP.classList.add('active');
+      engineNative.classList.remove('active');
+      djEngine.setStretchEngineMode('dsp');
+    });
+  }
 
   // Audio Upload
   trackUploadInput.addEventListener('change', handleTrackUpload);
