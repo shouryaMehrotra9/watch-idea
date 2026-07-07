@@ -448,13 +448,13 @@ class AIDJEngine {
 
   updateDynamicSliceDurations() {
     if (this.heartRate >= 145) {
-      // Peak Zone: Megamix Mode! Play short 30s-45s energetic drop slices (enforcing 30s minimum)
-      this.targetSliceDuration = 30;
-      this.maxTrackPlayDuration = 45;
-    } else if (this.heartRate >= 110) {
-      // Cardio Zone: Balanced mixing (60s-90s radio-style slices)
+      // Peak Zone: Play longer (60s to 120s) if the song fits, with a 30s minimum floor
       this.targetSliceDuration = 60;
-      this.maxTrackPlayDuration = 90;
+      this.maxTrackPlayDuration = 120;
+    } else if (this.heartRate >= 110) {
+      // Cardio Zone: Balanced mixing (90s to 180s slices)
+      this.targetSliceDuration = 90;
+      this.maxTrackPlayDuration = 180;
     } else {
       // Warmup/Recovery: Flow state. Play long/full songs (3-4 minutes)
       this.targetSliceDuration = 180;
