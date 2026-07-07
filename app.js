@@ -49,6 +49,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const statusIndicator = document.getElementById('statusIndicator');
   const engineNative = document.getElementById('engineNative');
   const engineDSP = document.getElementById('engineDSP');
+  const masterVolumeSlider = document.getElementById('masterVolumeSlider');
+  const volumeSliderVal = document.getElementById('volumeSliderVal');
   
   const canvasEqualizer = document.getElementById('canvasEqualizer');
   const ctxEq = canvasEqualizer.getContext('2d');
@@ -208,6 +210,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const bpm = parseInt(e.target.value);
     triggerHeartRateChange(bpm);
   });
+  
+  if (masterVolumeSlider) {
+    masterVolumeSlider.addEventListener('input', (e) => {
+      const volPercent = parseInt(e.target.value);
+      if (volumeSliderVal) volumeSliderVal.innerText = volPercent;
+      djEngine.setVolume(volPercent / 100);
+    });
+  }
   
   // Presets listeners
   const presets = [presetWarmup, presetSteady, presetSprint, presetCooldown];

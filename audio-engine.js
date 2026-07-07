@@ -71,6 +71,7 @@ class AIDJEngine {
     this.activeTransitionInterval = null; // Store active tempo slam interval
     this.lastTransitionTime = 0; // Timestamp of last transition completion (in seconds)
     this.minPlayTimeBetweenTransitions = 30; // 30 seconds minimum playback cooldown between auto-switches
+    this.masterGain = null;
     
     // Fallback Procedural Beat Synthesizer
     this.isSynthFallbackActive = false;
@@ -190,7 +191,11 @@ class AIDJEngine {
       this.filterB.connect(this.gainB);
       this.gainB.connect(this.analyserNode);
       
-      this.analyserNode.connect(this.audioCtx.destination);
+      this.masterGain = this.audioCtx.createGain();
+      this.masterGain.gain.setValueAtTime(0.8, this.audioCtx.currentTime); // default to 80% volume
+      
+      this.analyserNode.connect(this.masterGain);
+      this.masterGain.connect(this.audioCtx.destination);
       
       // Dynamic route initialization (default to bypassed for standard speed)
       this.connectDeckNodes('A', false);
@@ -1408,6 +1413,13 @@ class AIDJEngine {
     this.stretchEngineMode = mode;
     this.log(`Stretching Engine mode set to: ${mode.toUpperCase()}`, "system");
     this.updatePlaybackRate();
+  }
+
+  setVolume(val) {
+    if (this.masterGain && this.audioCtx) {
+      const volume = Math.max(0, Math.min(1, val));
+      this.masterGain.gain.setTargetAtTime(volume, this.audioCtx.currentTime, 0.01);
+    }
   }
 
   updatePitchShifterForDeck(deckName, rate) {
