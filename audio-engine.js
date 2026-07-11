@@ -73,6 +73,10 @@ class AIDJEngine {
     this.minPlayTimeBetweenTransitions = 30; // 30 seconds minimum playback cooldown between auto-switches
     this.masterGain = null;
     this.preloadedTrack = null;
+    this.recentEnergyHistory = [];
+    this.transitionHistoryLog = [];
+    this.workoutStats = { elapsedSeconds: 0, distanceKm: 0.0 };
+    this.tasteProfile = { styles: {}, genres: {} };
     
     // Fallback Procedural Beat Synthesizer
     this.isSynthFallbackActive = false;
@@ -257,6 +261,13 @@ class AIDJEngine {
         this.playedHistory.splice(index, 1);
       }
       this.playedHistory.push(track.id);
+      
+      // Record energy in narrative arc history
+      const trackEnergy = track.energy !== undefined ? track.energy : 0.5;
+      this.recentEnergyHistory.push(trackEnergy);
+      if (this.recentEnergyHistory.length > 6) {
+        this.recentEnergyHistory.shift();
+      }
       
       const tracksPool = window.TRACKS || [];
       const maxHistory = Math.max(4, tracksPool.length - 2); // Dynamic history size
@@ -678,21 +689,45 @@ class AIDJEngine {
     
     let maxSim = 0.5; // neutral default
     if (currentChunk && t.chunks && t.chunks.length > 0) {
+      const srcChunks = this.currentTrack ? this.currentTrack.chunks : [];
+      const curExpanded = this.getExpandedVector(currentChunk, srcChunks);
       for (const c of t.chunks) {
-        const sim = this.cosineSimilarity(currentChunk.vector, c.vector);
+        const cExpanded = this.getExpandedVector(c, t.chunks);
+        const sim = this.cosineSimilarity(curExpanded, cExpanded);
         if (sim > maxSim) maxSim = sim;
       }
     }
     const spectralScore = (1.0 - maxSim) * 100; // 30% weight total
     
     // 3. Harmonic Key Compatibility
-    let keyScore = 0.5;
-    if (this.currentTrack && this.currentTrack.key && t.key) {
-      keyScore = this.getHarmonicCompatibility(this.currentTrack.key, t.key);
-    }
+    const key1 = this.getTrackKey(this.currentTrack ? this.currentTrack.id : null);
+    const key2 = this.getTrackKey(t.id);
+    const keyScore = this.getHarmonicCompatibility(key1, key2);
     const harmonicScore = (1.0 - keyScore) * 100; // 20% weight total
     
-    return (bioScore * 0.5) + (spectralScore * 0.3) + (harmonicScore * 0.2) + varietyPenalty;
+    // 4. Narrative Arc Energy Variety Penalty
+    let energyVarietyPenalty = 0;
+    if (this.recentEnergyHistory.length >= 3) {
+      const last3AreHigh = this.recentEnergyHistory.slice(-3).every(e => e >= 0.8);
+      const tEnergy = t.energy !== undefined ? t.energy : 0.5;
+      if (last3AreHigh && tEnergy >= 0.8) {
+        energyVarietyPenalty = 20; // 20 points penalty to the total score to favor build/release tracks
+      }
+    }
+    
+    // 5. User Taste Profile Bias
+    let tasteBias = 0;
+    if (this.tasteProfile && this.tasteProfile.genres) {
+      const genre = t.genre || 'unknown';
+      const rating = this.tasteProfile.genres[genre] || 0;
+      if (rating > 0) {
+        tasteBias = -Math.min(10, rating * 1.5); // Boost: reduces score (highly desired)
+      } else if (rating < 0) {
+        tasteBias = Math.min(15, Math.abs(rating) * 2.5); // Penalty: increases score (undesired)
+      }
+    }
+    
+    return (bioScore * 0.5) + (spectralScore * 0.3) + (harmonicScore * 0.2) + varietyPenalty + energyVarietyPenalty + tasteBias;
   }
 
   autoSwitchToZone(targetZone, bpm) {
@@ -754,6 +789,45 @@ class AIDJEngine {
       return availableStyles[Math.floor(Math.random() * availableStyles.length)];
     })();
     this.lastTransitionStyle = style;
+
+    // Record transition history and schedule post-transition cardiac feedback check
+    const fromId = this.currentTrack ? this.currentTrack.id : null;
+    const toId = targetTrack.id;
+    const initialHr = this.heartRate;
+    const transitionLog = {
+      style,
+      fromTrackId: fromId,
+      toTrackId: toId,
+      hrAtTransition: initialHr,
+      hrDelta: 0,
+      genre: targetTrack.genre
+    };
+    this.transitionHistoryLog.push(transitionLog);
+    if (this.transitionHistoryLog.length > 10) {
+      this.transitionHistoryLog.shift();
+    }
+    
+    // Post-transition cardiac feedback (30 seconds later)
+    setTimeout(() => {
+      const currentHr = this.heartRate;
+      const hrDelta = currentHr - initialHr;
+      transitionLog.hrDelta = hrDelta;
+      
+      // Update taste profile based on heart rate response!
+      // If heart rate goes up or stays high for a high-intensity transition, it's a positive response!
+      const isPositive = hrDelta >= 0;
+      
+      // Update style rating
+      if (!this.tasteProfile.styles[style]) this.tasteProfile.styles[style] = 0;
+      this.tasteProfile.styles[style] += isPositive ? 1 : -1;
+      
+      // Update genre rating
+      const genre = targetTrack.genre || 'unknown';
+      if (!this.tasteProfile.genres[genre]) this.tasteProfile.genres[genre] = 0;
+      this.tasteProfile.genres[genre] += isPositive ? 1 : -1;
+      
+      this.log(`AI DJ Taste Feedback: Transition style '${style}' / genre '${genre}' received cardiac delta of ${hrDelta} BPM (Rating: Style=${this.tasteProfile.styles[style]}, Genre=${this.tasteProfile.genres[genre]}).`, "system");
+    }, 30000);
     
     this.log(`AI DJ TRANSITION STYLE: Engaging '${style.toUpperCase()}' (${crossfadeTime}s crossfade) connecting current track to '${targetTrack.title}'`, "transition");
     
@@ -831,23 +905,69 @@ class AIDJEngine {
         const rotation = playCount % 3;
         const getSectionStart = (type) => this.getSectionStartFromTrack(targetTrack, type);
         
-        // ── STAGE 2: GEMINI AI BRAIN picks the best chunk + crossfade style ──────────
-        // Ask Gemini asynchronously; the result resolves before we set currentTime
-        // because onMetadataLoaded is itself called inside an async IIFE below.
-        const geminiResult = await this.askGeminiForBestChunk(targetTrack, activeDeck.currentTime);
+        // ── STAGE 2: GEMINI AI BRAIN (Latency-Hedged Calling) ───────────────────────
+        let geminiResult = null;
+        let cosineMatch = null;
+        
+        // Start Gemini request and local cosine match concurrently
+        const geminiPromise = this.askGeminiForBestChunk(targetTrack, activeDeck.currentTime);
+        const localPromise = (async () => {
+          return this.findBestChunkByCosine(targetTrack, activeDeck.currentTime);
+        })();
+        
+        try {
+          // Use Promise.race with a hard timeout of 600ms
+          geminiResult = await Promise.race([
+            geminiPromise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error("Hedge timeout")), 600))
+          ]);
+          
+          // Gating: check confidence score (must be >= 0.65)
+          if (geminiResult && geminiResult.confidence < 0.65) {
+            this.log(`[GEMINI] Confidence score (${geminiResult.confidence}) under threshold 0.65. Falling back to local cosine.`, "warn");
+            geminiResult = null;
+          }
+        } catch (e) {
+          this.log(`[GEMINI] Call hedged or timed out (${e.message}). Using local cosine matching.`, "warn");
+        }
         
         if (geminiResult) {
           jumpTime       = geminiResult.jumpTime;
           startSec       = this.getSectionTypeAtTime(targetTrack, jumpTime);
           crossfadeStyle = geminiResult.transitionStyle || crossfadeStyle;
+          
+          // Dispatch live reasoning update event for UI transparency
+          if (window.dispatchEvent) {
+            window.dispatchEvent(new CustomEvent('ai-dj-reasoning', {
+              detail: {
+                from: this.currentTrack ? this.currentTrack.title : 'None',
+                to: targetTrack.title,
+                style: crossfadeStyle,
+                reason: geminiResult.reason
+              }
+            }));
+          }
           this.log(`[GEMINI] → '${targetTrack.title}' t=${jumpTime.toFixed(1)}s §=${startSec} style=${crossfadeStyle.toUpperCase()} | ${geminiResult.reason}`, "ai");
         } else {
           // ── FALLBACK A: cosine similarity over chunk embeddings ──────────────────
-          const cosineMatch = this.findBestChunkByCosine(targetTrack, activeDeck.currentTime);
+          cosineMatch = await localPromise;
           if (cosineMatch) {
             jumpTime = cosineMatch.startTime;
             startSec = this.getSectionTypeAtTime(targetTrack, jumpTime);
-            this.log(`[EMBED] Cosine match → '${targetTrack.title}' t=${jumpTime.toFixed(1)}s (sim=${cosineMatch.similarity.toFixed(3)})`, "ai");
+            // Apply fallback style policy matching guideline families
+            crossfadeStyle = this.getStyleForMismatch(this.currentTrack, targetTrack, startSec);
+            
+            if (window.dispatchEvent) {
+              window.dispatchEvent(new CustomEvent('ai-dj-reasoning', {
+                detail: {
+                  from: this.currentTrack ? this.currentTrack.title : 'None',
+                  to: targetTrack.title,
+                  style: crossfadeStyle,
+                  reason: `Local matching: aligned by beat phase & audio momentum.`
+                }
+              }));
+            }
+            this.log(`[EMBED] Cosine match → '${targetTrack.title}' t=${jumpTime.toFixed(1)}s (sim=${cosineMatch.similarity.toFixed(3)}) using style=${crossfadeStyle.toUpperCase()}`, "ai");
           } else {
             // ── FALLBACK B: section-table rotation (legacy) ────────────────────────
             if (this.heartRate >= 125) {
@@ -1137,7 +1257,19 @@ class AIDJEngine {
     
     available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
     const candidates = available.slice(0, 3);
-    const nextTrack = candidates.length > 0 ? candidates[Math.floor(Math.random() * candidates.length)] : tracksPool[0];
+    let nextTrack;
+    if (candidates.length > 0) {
+      const rand = Math.random();
+      if (rand < 0.60 || candidates.length === 1) {
+        nextTrack = candidates[0];
+      } else if (rand < 0.85 || candidates.length === 2) {
+        nextTrack = candidates[1];
+      } else {
+        nextTrack = candidates[2];
+      }
+    } else {
+      nextTrack = tracksPool[0];
+    }
     this.preloadedTrack = nextTrack;
     
     if (nextTrack) {
@@ -1208,7 +1340,18 @@ class AIDJEngine {
       available.sort((a, b) => getMatchScore(a) - getMatchScore(b));
       
       const candidates = available.slice(0, 3);
-      nextTrack = candidates.length > 0 ? candidates[Math.floor(Math.random() * candidates.length)] : tracksPool[0];
+      if (candidates.length > 0) {
+        const rand = Math.random();
+        if (rand < 0.60 || candidates.length === 1) {
+          nextTrack = candidates[0];
+        } else if (rand < 0.85 || candidates.length === 2) {
+          nextTrack = candidates[1];
+        } else {
+          nextTrack = candidates[2];
+        }
+      } else {
+        nextTrack = tracksPool[0];
+      }
     }
     
     this.preloadedTrack = null;
@@ -2330,6 +2473,100 @@ class AIDJEngine {
     return bestKey;
   }
 
+  getStyleForMismatch(fromTrack, toTrack, targetSection) {
+    const currentZone = this.heartRate >= 145 ? 'peak' : (this.heartRate >= 110 ? 'cardio' : 'warmup');
+    const targetZone = toTrack.zone;
+    
+    // Zone shift gets dramatic swell
+    if (currentZone !== targetZone) {
+      return 'dramatic_swell';
+    }
+    
+    // Tempo mismatch
+    const bpmDiff = Math.abs((fromTrack ? fromTrack.bpm : 100) - toTrack.bpm);
+    if (bpmDiff >= 15) {
+      return Math.random() < 0.5 ? 'tempo_slam' : 'filter_sweep';
+    }
+    
+    // Energy mismatch
+    const fromEnergy = fromTrack ? fromTrack.energy : 0.5;
+    const toEnergy = toTrack.energy;
+    if (Math.abs(fromEnergy - toEnergy) >= 0.3) {
+      return Math.random() < 0.5 ? 'bass_cut' : 'echo_out';
+    }
+    
+    return 'filter_sweep';
+  }
+
+  getExpandedVector(chunk, chunks) {
+    if (!chunk || !chunk.vector || !chunks) return new Float32Array(9);
+    const idx = chunks.indexOf(chunk);
+    const prev = idx > 0 ? chunks[idx - 1] : chunk;
+    const v = chunk.vector;
+    const pv = prev.vector;
+    
+    // Create a 9-dimensional expanded vector (7 static + 2 deltas: delta RMS, delta Centroid)
+    const expanded = new Float32Array(9);
+    for (let i = 0; i < 7; i++) expanded[i] = v[i];
+    expanded[7] = v[0] - pv[0]; // Delta RMS
+    expanded[8] = v[1] - pv[1]; // Delta Centroid
+    return expanded;
+  }
+
+  getChunkBeatPhase(chunk, track) {
+    if (!chunk || !track) return 0.0;
+    const bpm = track.bpm || 100;
+    const beatDuration = 60 / bpm;
+    const firstPeak = track.firstPeak || 0.0;
+    const elapsed = chunk.startTime - firstPeak;
+    const beats = elapsed / beatDuration;
+    // Modulo 4 beats representing 1 bar / half-bar phase
+    return ((beats % 4) + 4) % 4;
+  }
+
+  getTrackKey(trackId) {
+    const keys = {
+      "stan": "8A",             // A Minor
+      "lose_yourself": "8A",     // A Minor
+      "the_way_i_am": "4A",      // F Minor
+      "eight_mile": "8A",        // A Minor
+      "business": "10A",         // B Minor
+      "white_america": "4A",     // F Minor
+      "good_guy": "7A",          // D Minor
+      "till_i_collapse": "1A",   // G# Minor
+      "venom": "9A",             // E Minor
+      "rap_god": "11A",          // F# Minor
+      "lucky_you": "2A",         // E# Minor
+      "ringer": "3A",            // Bb Minor
+      "greatest": "5A",          // C Minor
+      "normal": "6A",            // G Minor
+      "stepping_stone": "7A",    // D Minor
+      "fall": "8A",              // A Minor
+      "kamikaze": "12A",         // F# Minor
+      "nice_guy": "10A",         // B Minor
+      "good_guy_album": "7A",
+      "venom_album": "9A",
+      "premonition": "1A",
+      "unaccommodating": "11A",
+      "you_gon_learn": "3A",
+      "those_kinda_nights": "5A",
+      "in_too_deep": "6A",
+      "godzilla_album": "8A",
+      "darkness": "9A",
+      "leaving_heaven": "2A",
+      "yah_yah": "12A",
+      "stepdad": "4A",
+      "marsh": "10A",
+      "never_love_again": "1A",
+      "little_engine": "11A",
+      "lock_it_up": "3A",
+      "farewell": "6A",
+      "no_regrets": "7A",
+      "i_will": "8A"
+    };
+    return keys[trackId] || "8A"; // Default to 8A if not found or custom upload
+  }
+
   getHarmonicCompatibility(key1, key2) {
     if (!key1 || !key2) return 0.5;
     
@@ -2672,15 +2909,34 @@ class AIDJEngine {
                       || srcChunks[srcChunks.length - 1];
     if (!curChunk) return null;
 
-    // Pre-filter: compute cosine similarity for unplayed target chunks, take top 5
-    const scored = targetTrack.chunks
-      .map((c, idx) => ({ c, idx }))
-      .filter(item => !this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === item.c.startTime))
-      .map(item => ({
+    // Pre-filter: phase-align chunks and select top 5 using expanded vector cosine matching
+    const srcPhase = this.getChunkBeatPhase(curChunk, this.currentTrack);
+    const rawCandidates = targetTrack.chunks.map((c, idx) => ({ c, idx }));
+    
+    let phaseAligned = rawCandidates.filter(item => {
+      const isPlayed = this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === item.c.startTime);
+      if (isPlayed) return false;
+      const targetPhase = this.getChunkBeatPhase(item.c, targetTrack);
+      const phaseDiff = Math.abs(srcPhase - targetPhase);
+      const wrappedPhaseDiff = Math.min(phaseDiff, 4 - phaseDiff);
+      return wrappedPhaseDiff <= 0.15;
+    });
+
+    if (phaseAligned.length === 0) {
+      phaseAligned = rawCandidates.filter(item => {
+        return !this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === item.c.startTime);
+      });
+    }
+
+    const curExpanded = this.getExpandedVector(curChunk, srcChunks);
+    const scored = phaseAligned.map(item => {
+      const cExpanded = this.getExpandedVector(item.c, targetTrack.chunks);
+      return {
         idx: item.idx,
         chunk: item.c,
-        score: this.cosineSimilarity(curChunk.vector, item.c.vector)
-      })).sort((a, b) => b.score - a.score).slice(0, 5);
+        score: this.cosineSimilarity(curExpanded, cExpanded)
+      };
+    }).sort((a, b) => b.score - a.score).slice(0, 5);
 
     const zone      = this.heartRate >= 145 ? 'PEAK' : (this.heartRate >= 110 ? 'CARDIO' : 'WARMUP');
     const curSec    = this.getSectionTypeAtTime(this.currentTrack, currentTime);
@@ -2694,26 +2950,61 @@ class AIDJEngine {
       vector:    Array.from(s.chunk.vector).map(v => +v.toFixed(3))
     }));
 
+    // Workout stats formatting
+    const elapsedMins = Math.floor(this.workoutStats.elapsedSeconds / 60);
+    const elapsedSecs = this.workoutStats.elapsedSeconds % 60;
+    const statsText = `Elapsed Time: ${elapsedMins}:${String(elapsedSecs).padStart(2, '0')} | Distance: ${this.workoutStats.distanceKm.toFixed(2)} km`;
+    
+    // History log formatting
+    const historyLogEntries = this.transitionHistoryLog.slice(-3).map((l, i) => {
+      return `${i + 1}. Style: ${l.style} | Outgoing: ${l.fromTrackId || 'None'} -> Incoming: ${l.toTrackId} | HR Delta 30s post: ${l.hrDelta >= 0 ? '+' : ''}${l.hrDelta} BPM`;
+    }).join('\n');
+    const historyText = historyLogEntries.length > 0 ? historyLogEntries : "None (First transition of workout session).";
+    
+    // House Style priming
+    const preferredStyles = Object.entries(this.tasteProfile.styles)
+      .filter(([_, rating]) => rating > 0)
+      .map(([style]) => style);
+    const houseStyleText = preferredStyles.length > 0
+      ? `Runner's biometric response indicates positive momentum for these styles: ${preferredStyles.join(', ')}`
+      : "Mix transition styles dynamically to maintain variety.";
+
+    // Style Repetition constraint
+    const preventRepetitionText = this.lastTransitionStyle 
+      ? `CRITICAL: Do NOT select "${this.lastTransitionStyle}" as the transitionStyle (choose from others), since it was used in the previous transition.`
+      : "";
+
     const prompt = `You are an AI DJ engine making a live crossfade decision for a runner.
 
-CURRENT STATE:
+WORKOUT TELEMETRY:
 - Heart rate: ${this.heartRate} BPM  |  Zone: ${zone}
+- Workout Stats: ${statsText}
+
+DJ HISTORY & TASTE PROFILE:
+- Last 3 Transitions:
+${historyText}
+- House Style Guide: ${houseStyleText}
+${preventRepetitionText}
+
+CURRENT SONIC METRICS:
 - Now playing: "${this.currentTrack.title}" at t=${currentTime.toFixed(1)}s  (section: ${curSec})
 - Current chunk embedding [${dimLabels.join(', ')}]:
   ${Array.from(curChunk.vector).map(v => v.toFixed(3)).join(', ')}
 
 TARGET TRACK: "${targetTrack.title}" (${targetTrack.bpm} BPM)
-TOP-5 CANDIDATE CHUNKS (pre-filtered by cosine similarity):
+TOP-5 CANDIDATE CHUNKS (pre-filtered by phase-alignment and cosine similarity):
 ${JSON.stringify(candidateJSON, null, 2)}
 
 Pick the single best chunk to crossfade into, considering:
 • Sonic continuity (embedding similarity)
 • Runner's heart rate zone and energy arc
 • Musical momentum and section energy
-• Which transition style fits the sonic character
+• Which transition style fits the sonic character based on these constraints:
+  - filter_sweep / tempo_slam: use for tempo mismatches, routine mid-song switches
+  - bass_cut / echo_out: use for energy mismatches, drop-to-drop switches
+  - tape_stop / pitch_riser: reserve for songs naturally ending or manual skips
+  - dramatic_swell: use for heart rate zone shifts (e.g. Cardio -> Peak)
 
-Available transition styles: filter_sweep, tempo_slam, echo_out, bass_cut, tape_stop, pitch_riser, dramatic_swell
- 
 Reply ONLY with valid JSON — no markdown, no prose:
 {"chunkIndex":<0-4>,"confidence":<0.0-1.0>,"transitionStyle":"<style>","reason":"<one concise sentence>"}`.trim();
 
@@ -2762,14 +3053,30 @@ Reply ONLY with valid JSON — no markdown, no prose:
                       || srcChunks[srcChunks.length - 1];
     if (!curChunk) return null;
 
+    const curExpanded = this.getExpandedVector(curChunk, srcChunks);
+    const srcPhase = this.getChunkBeatPhase(curChunk, this.currentTrack);
     const targetEnergy = this.getTargetEnergy(this.heartRate);
-    let best = null, bestScore = -Infinity;
-    for (const c of targetTrack.chunks) {
-      // Prevent playing the same chunk recently
+    
+    // Beat-Phase alignment filter
+    let candidates = targetTrack.chunks.filter(c => {
       const isPlayed = this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === c.startTime);
-      if (isPlayed) continue;
-      
-      const sim   = this.cosineSimilarity(curChunk.vector, c.vector);
+      if (isPlayed) return false;
+      const targetPhase = this.getChunkBeatPhase(c, targetTrack);
+      const phaseDiff = Math.abs(srcPhase - targetPhase);
+      const wrappedPhaseDiff = Math.min(phaseDiff, 4 - phaseDiff);
+      return wrappedPhaseDiff <= 0.15;
+    });
+
+    if (candidates.length === 0) {
+      candidates = targetTrack.chunks.filter(c => {
+        return !this.playedChunksHistory.some(h => h.trackId === targetTrack.id && h.startTime === c.startTime);
+      });
+    }
+    
+    let best = null, bestScore = -Infinity;
+    for (const c of candidates) {
+      const cExpanded = this.getExpandedVector(c, targetTrack.chunks);
+      const sim   = this.cosineSimilarity(curExpanded, cExpanded);
       const bias  = 0.08 * (1.0 - Math.abs(c.vector[0] - targetEnergy)); // RMS dim
       const score = sim + bias;
       if (score > bestScore) { bestScore = score; best = { startTime: c.startTime, similarity: sim }; }

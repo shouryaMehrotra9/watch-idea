@@ -381,6 +381,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!djEngine.isPlaying) return;
     
     workoutSeconds++;
+    djEngine.workoutStats = {
+      elapsedSeconds: workoutSeconds,
+      distanceKm: simulatedDistance
+    };
     
     // Format timer
     const hrs = String(Math.floor(workoutSeconds / 3600)).padStart(2, '0');
@@ -799,4 +803,13 @@ document.addEventListener('DOMContentLoaded', () => {
     
     draw();
   }
+
+  // Listen for AI DJ Reasoning events to update the UI banner
+  const djReasoningText = document.getElementById('djReasoningText');
+  window.addEventListener('ai-dj-reasoning', (e) => {
+    if (djReasoningText && e.detail) {
+      const { from, to, style, reason } = e.detail;
+      djReasoningText.innerHTML = `Crossfaded with <strong>${style.toUpperCase()}</strong>: "${from}" &rarr; "${to}". <br/><em>Reason: ${reason}</em>`;
+    }
+  });
 });
