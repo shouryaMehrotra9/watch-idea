@@ -286,6 +286,8 @@ class AIDJEngine {
     
     this.isSynthFallbackActive = false;
     this.stopSynthFallback();
+    this.preloadedTrack = null;
+    this.isPreloading = false;
     
     this.log(`Loading track: ${track.title} by ${track.artist}`, "info");
     
@@ -808,7 +810,10 @@ class AIDJEngine {
     }
     
     // Post-transition cardiac feedback (30 seconds later)
-    setTimeout(() => {
+    if (this.cardiacFeedbackTimeoutId) {
+      clearTimeout(this.cardiacFeedbackTimeoutId);
+    }
+    this.cardiacFeedbackTimeoutId = setTimeout(() => {
       const currentHr = this.heartRate;
       const hrDelta = currentHr - initialHr;
       transitionLog.hrDelta = hrDelta;
@@ -870,6 +875,8 @@ class AIDJEngine {
         if (this.isTransitioning) {
           this.log(`Transition to '${targetTrack.title}' timed out (loadedmetadata did not fire in 8s). Cancelling transition.`, "warn");
           this.isTransitioning = false;
+          this.preloadedTrack = null;
+          this.isPreloading = false;
           inactiveDeck.removeEventListener('loadedmetadata', onMetadataLoaded);
           inactiveDeck.removeEventListener('error', onMetadataError);
         }
@@ -879,6 +886,8 @@ class AIDJEngine {
         clearTimeout(transitionTimeoutId);
         this.log(`Failed to load audio for '${targetTrack.title}' (404 Not Found or format unsupported). Cancelling transition.`, "warn");
         this.isTransitioning = false;
+        this.preloadedTrack = null;
+        this.isPreloading = false;
         inactiveDeck.removeEventListener('loadedmetadata', onMetadataLoaded);
         inactiveDeck.removeEventListener('error', onMetadataError);
       };
@@ -1017,6 +1026,14 @@ class AIDJEngine {
         // Open inactive filter initially unless styling overrides
         inactiveFilter.type = 'lowpass';
         inactiveFilter.frequency.setValueAtTime(20000, this.audioCtx.currentTime);
+        
+        // Guard play trigger: check if runner paused context while loading was resolving
+        if (!this.isPlaying) {
+          this.log(`AI DJ: Transition paused during loading context. Aborting active play.`, "info");
+          this.isTransitioning = false;
+          inactiveGain.gain.setValueAtTime(0.0, this.audioCtx.currentTime);
+          return;
+        }
         
         inactiveDeck.play().then(() => {
           this.seekDeckToTime(inactiveDeck, jumpTime); // Force cue again inside resolution to ensure browser respects it
@@ -1354,6 +1371,8 @@ class AIDJEngine {
 
   prevTrack() {
     if (this.isTransitioning) return;
+    this.preloadedTrack = null;
+    this.isPreloading = false;
     this.log("User clicked Prev. AI DJ reverting to previous track...", "info");
     
     let targetZone = 'warmup';
@@ -2624,7 +2643,10 @@ class AIDJEngine {
       }
     }
     
-    return { bpm: modeBpm, firstPeak: peaks[0] || 0.0 };
+    const detectedPeak = peaks[0] || 0.0;
+    const beatDuration = 60 / modeBpm;
+    const snappedPeak = detectedPeak % beatDuration;
+    return { bpm: modeBpm, firstPeak: snappedPeak };
   }
 
   detectSections(channelData, sampleRate) {
@@ -3168,7 +3190,7 @@ function createDelayTimeBuffer(context, activeTime, fadeTime, shiftUp) {
     
     for (var i = 0; i < length1; ++i) {
         if (shiftUp) {
-            p[i] = (length1 - i) / length;
+            p[i] = (length1 - i) / length1;
         } else {
             p[i] = i / length1;
         }

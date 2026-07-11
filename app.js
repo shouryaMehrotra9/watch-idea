@@ -637,117 +637,6 @@ document.addEventListener('DOMContentLoaded', () => {
     function draw() {
       animationFrameId = requestAnimationFrame(draw);
       
-      const width = canvasEqualizer.width;
-      const height = canvasEqualizer.height;
-      
-      ctxEq.fillStyle = '#020306';
-      ctxEq.fillRect(0, 0, width, height);
-      
-      if (!djEngine.isPlaying) {
-        ctxEq.lineWidth = 2;
-        ctxEq.strokeStyle = 'rgba(0, 242, 254, 0.2)';
-        ctxEq.beginPath();
-        ctxEq.moveTo(0, height / 2);
-        ctxEq.lineTo(width, height / 2);
-        ctxEq.stroke();
-        return;
-      }
-      
-      if (djEngine.isSynthFallbackActive) {
-        ctxEq.lineWidth = 3;
-        ctxEq.strokeStyle = djEngine.currentSection === 'drop' ? 'var(--accent-pink)' : 'var(--accent-cyan)';
-        
-        ctxEq.beginPath();
-        const sliceWidth = width / 60;
-        let x = 0;
-        const beatMod = (djEngine.synthStep % 4) === 0 ? 1 : 0.3;
-        
-        for (let i = 0; i < 60; i++) {
-          const angle = (i / 60) * Math.PI * 8;
-          const amplitude = (height / 3) * Math.sin(angle + Date.now() / 80) * beatMod * (Math.random() * 0.4 + 0.6);
-          const y = height / 2 + amplitude;
-          if (i === 0) ctxEq.moveTo(x, y);
-          else ctxEq.lineTo(x, y);
-          x += sliceWidth;
-        }
-        ctxEq.stroke();
-        
-      } else {
-        djEngine.analyserNode.getByteFrequencyData(dataArray);
-        const barWidth = (width / bufferLength) * 2.5;
-        let x = 0;
-        for (let i = 0; i < bufferLength; i++) {
-          const barHeight = dataArray[i];
-          let color = '138, 43, 226';
-          if (djEngine.currentSection === 'drop') color = '255, 46, 99';
-          else if (djEngine.currentSection === 'cooldown') color = '0, 255, 135';
-          else if (djEngine.currentSection === 'intro') color = '0, 242, 254';
-          ctxEq.fillStyle = `rgba(${color}, ${barHeight / 255})`;
-          ctxEq.fillRect(x, height - barHeight / 2, barWidth - 1, barHeight / 2);
-          x += barWidth;
-        }
-      }
-    }
-    draw();
-  }
-
-  // --- TIMELINE INTERACTIVE DRAGGING / SCRUBBING ---
-  const djTimeline = document.querySelector('.dj-timeline');
-  
-  function handleTimelineScrub(e) {
-    const rect = djTimeline.getBoundingClientRect();
-    const offsetX = e.clientX - rect.left;
-    const percent = Math.max(0, Math.min(1, offsetX / rect.width));
-    timelineProgress.style.width = `${percent * 100}%`;
-    Pipeline.emit(EVENTS.UI_SEEK, { percent });
-  }
-  
-  djTimeline.addEventListener('mousedown', (e) => {
-    if (!isWorkoutRunning) return;
-    isDraggingTimeline = true;
-    handleTimelineScrub(e);
-  });
-  
-  window.addEventListener('mousemove', (e) => {
-    if (isDraggingTimeline) handleTimelineScrub(e);
-  });
-  
-  window.addEventListener('mouseup', () => {
-    isDraggingTimeline = false;
-  });
-
-  djTimeline.addEventListener('touchstart', (e) => {
-    if (!isWorkoutRunning) return;
-    isDraggingTimeline = true;
-    handleTimelineScrub(e.touches[0]);
-  }, { passive: true });
-  
-  window.addEventListener('touchmove', (e) => {
-    if (isDraggingTimeline) handleTimelineScrub(e.touches[0]);
-  }, { passive: true });
-  
-  window.addEventListener('touchend', () => {
-    isDraggingTimeline = false;
-  });
-
-  // --- AUDIO EQUALIZER CANVAS VISUALIZER ---
-  
-  function resizeCanvas() {
-    canvasEqualizer.width = canvasEqualizer.parentElement.clientWidth;
-    canvasEqualizer.height = canvasEqualizer.parentElement.clientHeight;
-  }
-  
-  function startVisualizer() {
-    if (animationFrameId) {
-      cancelAnimationFrame(animationFrameId);
-    }
-    
-    const bufferLength = djEngine.analyserNode ? djEngine.analyserNode.frequencyBinCount : 128;
-    const dataArray = new Uint8Array(bufferLength);
-    
-    function draw() {
-      animationFrameId = requestAnimationFrame(draw);
-      
       // Clear canvas
       ctxEq.clearRect(0, 0, canvasEqualizer.width, canvasEqualizer.height);
       
@@ -803,6 +692,47 @@ document.addEventListener('DOMContentLoaded', () => {
     
     draw();
   }
+
+  // --- TIMELINE INTERACTIVE DRAGGING / SCRUBBING ---
+  const djTimeline = document.querySelector('.dj-timeline');
+  
+  function handleTimelineScrub(e) {
+    const rect = djTimeline.getBoundingClientRect();
+    const offsetX = e.clientX - rect.left;
+    const percent = Math.max(0, Math.min(1, offsetX / rect.width));
+    timelineProgress.style.width = `${percent * 100}%`;
+    Pipeline.emit(EVENTS.UI_SEEK, { percent });
+  }
+  
+  djTimeline.addEventListener('mousedown', (e) => {
+    if (!isWorkoutRunning) return;
+    isDraggingTimeline = true;
+    handleTimelineScrub(e);
+  });
+  
+  window.addEventListener('mousemove', (e) => {
+    if (isDraggingTimeline) handleTimelineScrub(e);
+  });
+  
+  window.addEventListener('mouseup', () => {
+    isDraggingTimeline = false;
+  });
+
+  djTimeline.addEventListener('touchstart', (e) => {
+    if (!isWorkoutRunning) return;
+    isDraggingTimeline = true;
+    handleTimelineScrub(e.touches[0]);
+  }, { passive: true });
+  
+  window.addEventListener('touchmove', (e) => {
+    if (isDraggingTimeline) handleTimelineScrub(e.touches[0]);
+  }, { passive: true });
+  
+  window.addEventListener('touchend', () => {
+    isDraggingTimeline = false;
+  });
+
+
 
   // Listen for AI DJ Reasoning events to update the UI banner
   const djReasoningText = document.getElementById('djReasoningText');

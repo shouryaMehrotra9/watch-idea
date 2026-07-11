@@ -1,4 +1,5 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 
@@ -88,7 +89,7 @@ const server = http.createServer((req, res) => {
           generationConfig: { temperature: 0.3, maxOutputTokens: 120 }
         });
 
-        const apiReq = http.request({
+        const apiReq = https.request({
           hostname: 'generativelanguage.googleapis.com',
           path: `/v1beta/models/gemini-2.0-flash:generateContent?key=${serverGeminiApiKey}`,
           method: 'POST',
