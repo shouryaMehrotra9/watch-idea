@@ -1288,16 +1288,6 @@ class AIDJEngine {
       this.log("nextTrack() called but a transition is already in progress. Skipping.", "warn");
       return;
     }
-    
-    const activeDeck = this.getActiveDeck();
-    if (activeDeck) {
-      const playhead = activeDeck.currentTime;
-      const elapsed = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
-      if (elapsed < 30.0 && this.currentTrack) {
-        this.log(`AI DJ Guard: Transition requested, but current track '${this.currentTrack.title}' has only played for ${Math.round(elapsed)}s. Enforcing 30s minimum play time.`, "system");
-        return;
-      }
-    }
     this.log("AI DJ determining next best track...", "info");
     
     let targetZone = 'warmup';
@@ -1364,17 +1354,6 @@ class AIDJEngine {
 
   prevTrack() {
     if (this.isTransitioning) return;
-    
-    const activeDeck = this.getActiveDeck();
-    if (activeDeck) {
-      const playhead = activeDeck.currentTime;
-      const elapsed = this.trackPlayStartTime !== undefined ? Math.abs(playhead - this.trackPlayStartTime) : playhead;
-      if (elapsed < 30.0 && this.currentTrack) {
-        this.log(`AI DJ Guard: Transition requested, but current track '${this.currentTrack.title}' has only played for ${Math.round(elapsed)}s. Enforcing 30s minimum play time.`, "system");
-        return;
-      }
-    }
-    
     this.log("User clicked Prev. AI DJ reverting to previous track...", "info");
     
     let targetZone = 'warmup';
