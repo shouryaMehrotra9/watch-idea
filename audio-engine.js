@@ -2730,10 +2730,9 @@ class AIDJEngine {
 
   embedChunks(channelData, sampleRate, trackBpm = 100, firstPeak = 0.0) {
     // Dynamic chunking: 8 beats worth of musical duration (2 bars in 4/4 time)
-    // Clamped between 2.5s and 6.0s to maintain stability in AI context
+    // Unclamped to ensure chunks across different-tempo tracks represent the exact same musical unit (8 beats)
     const beatsPerChunk = 8;
-    let winSec = (60 / trackBpm) * beatsPerChunk;
-    winSec = Math.max(2.5, Math.min(6.0, winSec));
+    const winSec = (60 / trackBpm) * beatsPerChunk;
     
     const WIN_SAMPLES = Math.round(winSec * sampleRate);
     const FFT_SIZE    = 2048; // must be power-of-2
